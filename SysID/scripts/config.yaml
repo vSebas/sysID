@@ -1,0 +1,42 @@
+simulator: mujoco  # simple/mujoco
+action: run        # generate, fit, run
+
+object:
+  side: 0.10       # meters
+  mass: 1.0        # kg
+  friction: 0.75   # Coulomb coefficient
+
+simulation:
+  dt: 0.0001
+  duration: 2   # s
+  gravity_z: -9.81 # m/s^2
+
+trials:
+  force_x: 10.0  # N; world frame, applied at COM
+  start: 0.30   # force starts at this time, seconds
+  end: 1.3     # force stops at this time, seconds
+
+observations:
+  hz: 30.0
+  noise_cm: 1.0   # cm; Gaussian standard deviation per position coordinate
+  seed: 7
+
+estimation:
+  initial_mass: 0.7
+  initial_friction: 0.15
+  mass_bounds: [0.4, 2.0]
+  friction_bounds: [0.05, 1.0]
+
+visualization:
+  display: true
+  trial: train    # train or test
+  parameters: truth # truth, initial, or estimated
+  zmq_url: tcp://127.0.0.1:6000
+  fps: 60.0
+  zoom: 3.0
+
+# relative to SysID/
+output:
+  demo: results/mujoco_demo/trajectory.npz
+  simple: results/cube
+  mujoco: results/cube_mujoco
