@@ -1,4 +1,4 @@
-simulator: mujoco  # simple/mujoco
+simulator: simple  # simple/mujoco
 action: run        # generate, fit, run
 
 object:
@@ -7,11 +7,14 @@ object:
   friction: 0.75   # Coulomb coefficient
 
 simulation:
-  dt: 0.0001
+  dt: 0.001
   duration: 2   # s
   gravity_z: -9.81 # m/s^2
 
 trials:
+  motion: toss  # toss or push
+  # Choose the initial state in task.py's Trial constructor.
+  # The following force pulse applies only to push.
   force_x: 10.0  # N; world frame, applied at COM
   start: 0.30   # force starts at this time, seconds
   end: 1.3     # force stops at this time, seconds
@@ -19,23 +22,21 @@ trials:
 observations:
   hz: 30.0
   noise_cm: 1.0   # cm; Gaussian standard deviation per position coordinate
-  seed: 7
+  seed: 0
 
 estimation:
-  initial_mass: 0.7
+  initial_mass: 0.7  # push only; toss fixes mass to object.mass
   initial_friction: 0.15
-  mass_bounds: [0.4, 2.0]
+  mass_bounds: [0.4, 2.0]  # push only
   friction_bounds: [0.05, 1.0]
 
 visualization:
-  display: true
-  trial: train    # train or test
   parameters: truth # truth, initial, or estimated
   zmq_url: tcp://127.0.0.1:6000
   fps: 60.0
   zoom: 3.0
 
-# relative to SysID/
+# Relative to the working directory.
 output:
   demo: results/mujoco_demo/trajectory.npz
   simple: results/cube

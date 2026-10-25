@@ -2,10 +2,10 @@ import json
 
 import mujoco
 import numpy as np
-import matplotlib.pyplot as plt
+from scipy.spatial.transform import Rotation
 
-from cube_trial import trial_from_config
-from cube_config import DEFAULT_CONFIG, load_config, output_path
+from task import trial_from_config
+from utils import load_config
 
 SIMULATOR_VERSION = mujoco.__version__
 
@@ -43,10 +43,12 @@ def make_simulator(parameters=None, trial=None, config=None):
     # Recompilation consistently updates mass AND uniform-box inertia.
     model = mujoco.MjModel.from_xml_string(xml)
     data = mujoco.MjData(model)
-    q, v = trial.initial_state()
+    q, v_world = trial.initial_state()
     data.qpos[:3] = q[:3]
     data.qpos[3:7] = q[[6, 3, 4, 5]]  # MuJoCo quaternion order: w, x, y, z
-    data.qvel[:] = v  # Shared trial starts at rest.
+    data.qvel[:3] = v_world[:3]
+    # A MuJoCo free joint uses body-frame angular velocity.
+    data.qvel[3:] = Rotation.from_quat(q[3:7]).inv().apply(v_world[3:])
     mujoco.mj_forward(model, data)
     return model, data
 
@@ -69,20 +71,3 @@ def rollout(trial, parameters=None, config=None):
         qs[k + 1], vs[k + 1], forces[k] = data.qpos, data.qvel, force_world
 
     return {"t": times, "q": qs, "v": vs, "forces_world": forces}
-
-def plot_velocity(times, vs, mass, friction):
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.plot(times, vs[:, :3])
-    ax.set(
-        title=f"MuJoCo velocity | mass={mass:.6g} kg | friction={friction:.6g}",
-        xlabel="Time [s]",
-        ylabel="Linear velocity [m/s]",
-    )
-    ax.legend(["x", "y", "z"])
-    ax.grid(alpha=0.2)
-    fig.tight_layout()
-    fig.savefig(
-        "mujoco_velocity_plot.png",
-        metadata={"mass_kg": str(mass), "friction": str(friction)},
-    )
-    plt.close(fig)

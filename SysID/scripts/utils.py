@@ -1,12 +1,30 @@
 import importlib
 import json
 import time
+import yaml
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
+from scipy.spatial.transform import Rotation
 
-from cube_config import load_config, output_path
-from cube_trial import Trial, trial_from_config
 
+from pathlib import Path
+
+DEFAULT_CONFIG = Path(__file__).with_name("config.yaml")
+SYSID_DIR = Path(__file__).resolve().parents[1]
+
+def load_config(path=DEFAULT_CONFIG):
+    with Path(path).open() as stream:
+        config = yaml.safe_load(stream)
+    return config
+
+def output_path(value):
+    return Path(value)
+
+def save_config(path, values):
+    Path(path).write_text(yaml.safe_dump(values, sort_keys=False))
 
 def replay(trajectory, side, simulator, visual):
     import meshcat
@@ -58,17 +76,26 @@ def replay(trajectory, side, simulator, visual):
         print("\nPlayback stopped.")
 
 
-def main(config=None):
+def view(config=None):
+    # task imports load_config from this module; import it here to avoid a cycle.
+    from task import Trial, trial_from_config
+
     config = load_config() if config is None else config
     simulator = config["simulator"]
     visual = config["visualization"]
-    name = visual["trial"]
     mode = visual["parameters"]
-    if name not in ("train", "test") or mode not in ("truth", "initial", "estimated"):
-        raise ValueError("Choose trial: train/test and parameters: truth/initial/estimated.")
+    if mode not in ("truth", "initial", "estimated"):
+        raise ValueError("Choose parameters: truth/initial/estimated.")
 
     output = output_path(config["output"][simulator])
-    trial = trial_from_config(config, name)
+    dataset_path = output / "dataset.json"
+    metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
+    names = metadata.get("trials", ["train"])
+    index = visual.get("trial", 1)
+    if not isinstance(index, int) or not 1 <= index <= len(names):
+        raise ValueError(f"visualization.trial must be between 1 and {len(names)}.")
+    name = names[index - 1]
+    trial = trial_from_config(config)
     observation_path = output / f"{name}_observations.npz"
     if observation_path.exists():
         with np.load(observation_path, allow_pickle=False) as data:
@@ -84,8 +111,11 @@ def main(config=None):
     else:
         parameters = None
         if mode == "initial":
-            parameters = [config["estimation"]["initial_mass"],
-                          config["estimation"]["initial_friction"]]
+            parameters = [
+                config["object"]["mass"] if trial.motion == "toss"
+                else config["estimation"]["initial_mass"],
+                config["estimation"]["initial_friction"],
+            ]
         elif mode == "estimated":
             summary_path = output / "summary.json"
             if not summary_path.exists():
@@ -98,9 +128,45 @@ def main(config=None):
         module = importlib.import_module(f"models.cube_{simulator}")
         trajectory = module.rollout(trial, parameters, config)
 
-    print(f"Viewing {simulator.upper()} | {name} | {mode}")
+    print(f"Viewing {simulator.upper()} | trial {index} | {mode}")
     replay(trajectory, trial.side, simulator, visual)
 
+def plot_results(output, train, predictions, truth, trajectory, parameters, name="train"):
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7), constrained_layout=True)
+    mass, friction = parameters
+    mass_label = "mass fixed" if train["trial"].motion == "toss" else "mass"
+    fig.suptitle(
+        f"{name} fit | {train['trial'].motion} | {mass_label}={mass:.6g} kg"
+        f" | friction={friction:.6g}"
+    )
+    for ax in axes.flat:
+        if train["trial"].motion == "push":
+            ax.axvspan(train["trial"].start, train["trial"].end,
+                       color="grey", alpha=.12, label="Known force active")
+        ax.set_xlabel("Time [s]")
+        ax.grid(alpha=.2)
 
-if __name__ == "__main__":
-    main()
+    times = train["times"]
+    for axis, (ax, label) in enumerate(zip(list(axes.flat)[:3], ("x", "y", "z"))):
+        ax.scatter(times, train["positions"][:, axis], s=12, c="black",
+                   label="Position observations")
+        ax.plot(times, predictions[f"{name}_estimated"][:, axis],
+                color="tab:orange", label="Estimated model")
+        if truth is not None and name in truth:
+            ax.plot(times, truth[name][:, axis], ":",
+                    color="tab:green", label="Ground truth")
+        ax.set(title=f"Training {label} position", ylabel=f"{label} position [m]")
+        ax.legend(fontsize=7)
+
+    velocity_ax = axes[1, 1]
+    velocities = trajectory["v"][:, :3]
+    if train["simulator"] == "simple":
+        velocities = Rotation.from_quat(trajectory["q"][:, 3:7]).apply(velocities)
+    for axis, label in enumerate(("x", "y", "z")):
+        velocity_ax.plot(trajectory["t"], velocities[:, axis], label=label)
+    velocity_ax.set(title="Best model velocity (world frame)",
+                    ylabel="Linear velocity [m/s]")
+    velocity_ax.legend(fontsize=7)
+    filename = "comparison.png" if name == "train" else f"comparison_{name}.png"
+    fig.savefig(output / filename, dpi=180)
+    plt.close(fig)

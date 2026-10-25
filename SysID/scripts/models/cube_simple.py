@@ -3,8 +3,8 @@ import numpy as np
 import pinocchio as pin
 import simple
 
-from cube_trial import trial_from_config
-from cube_config import load_config
+from task import trial_from_config
+from utils import load_config
 
 SIMULATOR_VERSION = simple.__version__
 
@@ -35,22 +35,42 @@ def make_simulator(parameters=None, trial=None, config=None):
         "floor", 0, pin.SE3.Identity(), coal.Halfspace(0.0, 0.0, 1.0, 0.0)
     ))
 
+    # Cube and floor default to plastic compliance 0 and elasticity 0
     geometry.addCollisionPair(pin.CollisionPair(cube_id, floor_id))
     sim = simple.Simulator(model, geometry)
-    sim.constraints_problem.setMaxNumberOfContactsPerCollisionPair(4)
+    sim.constraints_problem.setMaxNumberOfContactsPerCollisionPair(4)   # per cube-floor collision pair
     # Allocation initializes material defaults. Override every point afterward.
 
-    for generic_contact in sim.constraints_problem.frictional_point_constraint_models:
+    # Friction mechanisms:
+    # - Sticking: tangential friction can remain below the limit.
+    # - Sliding: Coulomb friction opposes slip at the limit.
+    # - Flight: no contact means no contact-friction impulse; μ remains unchanged.
+
+    # ### What our configuration assumes
+    # - One constant coefficient for the cube–floor interaction. Handles sticking (static) and sliding
+    # - The same coefficient at all contact points.
+    # - No separate static and kinetic coefficients configured
+    # - No viscous, rolling and torsional friction forces
+
+    # We override friction
+
+    # i think only coulumb contact and dry joint frictions are supported in SIMPLE. viscous can be supplied as external force/torque
+    # rolling and torsional are not supported
+    for generic_contact in sim.constraints_problem.frictional_point_constraint_models:  # each of the four generic contacts
         generic_contact.extract().set = pin.CoulombFrictionCone(float(friction))
+        
     sim.admm_constraint_solver_settings.max_iter = 1000
-    sim.admm_constraint_solver_settings.absolute_precision = 1e-8
-    sim.admm_constraint_solver_settings.relative_precision = 1e-8
+    sim.admm_constraint_solver_settings.absolute_precision = 1e-6
+    sim.admm_constraint_solver_settings.relative_precision = 1e-6
 
     return model, sim
 
 def rollout(trial, parameters=None, config=None):
     model, sim = make_simulator(parameters, trial, config)
-    q, v = trial.initial_state()
+    q, v_world = trial.initial_state()
+    rotation = pin.Quaternion(q[3:7]).toRotationMatrix()
+    # Pinocchio free-flyer velocities are expressed in the body frame
+    v = np.r_[rotation.T @ v_world[:3], rotation.T @ v_world[3:]]
     steps = round(trial.duration / trial.dt)
 
     times = np.arange(steps + 1) * trial.dt

@@ -1,17 +1,12 @@
 import importlib
 import json
 import time
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
+
 from scipy.optimize import least_squares
 
-from cube_config import DEFAULT_CONFIG, load_config, output_path, save_config
-from cube_trial import Trial, observe_positions, trial_from_config
-
-GRID_SIZE = 5
+from utils import load_config, output_path, save_config, plot_results, view
+from task import Trial, observe_positions, trials_from_config
 
 def load_data(path):
     with np.load(path, allow_pickle=False) as data:
@@ -30,35 +25,33 @@ def generate(config, simulate, version):
     observations = config["observations"]
     rng = np.random.default_rng(observations["seed"])
     sigma = observations["noise_cm"] / 100  # cm -> m; physics uses SI units
-    clean, trials = {}, {}
+    clean, names = {}, []
 
-    trial = trial_from_config(config, "train")
-    trials["train"] = trial.to_dict()
-    trajectory = simulate(trial)
-    times = np.arange(int(np.floor(trial.duration * observations["hz"])) + 1) / observations["hz"]
-    positions = observe_positions(trajectory, times)
-    observed = positions + rng.normal(0, sigma, positions.shape)
-    np.savez(
-        output / f"train_observations.npz",
-        times=times, positions=observed, sigma_position=sigma,
-        trial_json=json.dumps(trials["train"]), simulator=config["simulator"],
-    )
-    np.savez(output / f"train_truth_trajectory.npz", **trajectory)
-    clean["train"] = positions
+    for index, trial in enumerate(trials_from_config(config)):
+        name = "train" if index == 0 else f"train_{index + 1}"
+        names.append(name)
+        trajectory = simulate(trial)
+        times = np.arange(int(np.floor(trial.duration * observations["hz"])) + 1) / observations["hz"]
+        positions = observe_positions(trajectory, times)
+        observed = positions + rng.normal(0, sigma, positions.shape)
+        np.savez(
+            output / f"{name}_observations.npz",
+            times=times, positions=observed, sigma_position=sigma,
+            trial_json=json.dumps(trial.to_dict()), simulator=config["simulator"],
+        )
+        np.savez(output / f"{name}_truth_trajectory.npz", **trajectory)
+        clean[name] = positions
 
     np.savez(output / "truth.npz", mass=config["object"]["mass"],
              friction=config["object"]["friction"], **clean)
     metadata = {
-        "simulator": config["simulator"], "simulator_version": version,
-        "observation_type": "synthetic 3D positions, NOT tracked RGB/video",
-        "observation_hz": observations["hz"],
-        "noise_std_cm_per_axis": observations["noise_cm"], "noise_std_m_per_axis": sigma,
-        "seed": observations["seed"], "trials": trials,
-        "known": ["geometry", "initial state", "world-frame force at COM", "timing"],
+        "simulator": config["simulator"],
+        "simulator_version": version,
+        "trials": names,
     }
     (output / "dataset.json").write_text(json.dumps(metadata, indent=2))
     save_config(output / "config.yaml", config)
-    print(f"Generated observations in {output}")
+    print(f"Generated {len(names)} training trial(s) in {output}")
 
 def position_rmse_cm(predicted, target):
     return float(100 * np.sqrt(np.mean(np.sum((predicted - target) ** 2, axis=1))))
@@ -72,68 +65,87 @@ def errors(initial, estimated, target):
 def parameter_values(parameters):
     return {"mass_kg": float(parameters[0]), "friction": float(parameters[1])}
 
+def expand(values, initial, active):
+    parameters = initial.copy()
+    parameters[active] = values
+    return parameters
+
+def predict(parameters, train, cache, simulate):
+    key = tuple(float(value) for value in parameters)
+    if key not in cache:
+        trajectory = simulate(train["trial"], parameters)
+        cache[key] = observe_positions(trajectory, train["times"])
+    return cache[key]
+
+def residual(parameters, train, cache, simulate):
+    scale = train["sigma"] if train["sigma"] > 0 else 0.001
+    prediction = predict(parameters, train, cache, simulate)
+    return ((prediction - train["positions"]) / scale).ravel()
+
 def fit(config, simulate, version):
     output = output_path(config["output"][config["simulator"]])
-    train = load_data(output / "train_observations.npz")
+    dataset_path = output / "dataset.json"
+    metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
+    # The saved manifest determines which trials belong to this dataset.
+    names = metadata.get("trials", ["train"])
+    trains = [load_data(output / f"{name}_observations.npz") for name in names]
+    if any(train["simulator"] != config["simulator"] for train in trains):
+        raise ValueError("Saved observations use a different simulator.")
     options = config["estimation"]
-    initial = np.array([options["initial_mass"], options["initial_friction"]])
-    bounds = np.array([options["mass_bounds"], options["friction_bounds"]]).T
-    cache = {}
+    fit_mass = any(train["trial"].motion == "push" for train in trains)
+
+    initial = np.array([
+        options["initial_mass"] if fit_mass else config["object"]["mass"],
+        options["initial_friction"],
+    ])
+
+    # Physics backends always take [mass, friction]; optimize only observable parameters.
+    active = [0, 1] if fit_mass else [1]
+    bounds = np.array([
+        options["mass_bounds"] if fit_mass else [initial[0], initial[0]],
+        options["friction_bounds"],
+    ]).T
+
+    # Each trial has its own cache: equal parameters do not imply equal trajectories.
+    caches = [{} for train in trains]
     requests = 0
 
-    def predict(parameters):
-        key = tuple(float(value) for value in parameters)
-        if key not in cache:
-            trajectory = simulate(train["trial"], parameters)
-            cache[key] = observe_positions(trajectory, train["times"])
-        return cache[key]
-
-    def residual(parameters):
+    def objective(values):
         nonlocal requests
         requests += 1
-        scale = train["sigma"] if train["sigma"] > 0 else 0.001
-        return ((predict(parameters) - train["positions"]) / scale).ravel()
+        parameters = expand(values, initial, active)
+        return np.concatenate([
+            residual(parameters, train, cache, simulate)
+            for train, cache in zip(trains, caches)
+        ])
 
     started = time.perf_counter()
-    initial_prediction = predict(initial)
-
-    start = initial.copy()
-    best_cost = float(np.sum(residual(start) ** 2))
-    masses = np.linspace(*options["mass_bounds"], GRID_SIZE)
-    frictions = np.linspace(*options["friction_bounds"], GRID_SIZE)
-    grid = np.empty((len(frictions), len(masses)))
-
-    print("Fitting mass and friction...")
-    for i, friction in enumerate(frictions):
-        for j, mass in enumerate(masses):
-            candidate = np.array([mass, friction])
-            cost = float(np.sum(residual(candidate) ** 2))
-            grid[i, j] = position_rmse_cm(predict(candidate), train["positions"])
-            if cost < best_cost:
-                best_cost, start = cost, candidate
+    initial_predictions = [
+        predict(initial, train, cache, simulate)
+        for train, cache in zip(trains, caches)
+    ]
+    initial_cost = float(np.sum(objective(initial[active]) ** 2))
+    print(f"Using {len(trains)} training trial(s).")
+    print("Fitting mass and friction..." if fit_mass else
+          f"Fitting friction (mass fixed at {initial[0]:.4f} kg)...", flush=True)
 
     result = least_squares(
-        residual, start, bounds=bounds, jac="3-point",
-        diff_step=0.01, x_scale=[1.0, 0.3],
+        objective, initial[active],
+        bounds=bounds[:, active], jac="3-point",
+        diff_step=0.01, x_scale=np.array([1.0, 0.3])[active],
         ftol=1e-8, xtol=1e-8, gtol=1e-8,
     )
-    estimated = result.x if np.sum(residual(result.x) ** 2) <= best_cost else start
-    train_prediction = predict(estimated)
+
+    refined = expand(result.x, initial, active)
+    refined_cost = float(np.sum(result.fun ** 2))
+    estimated = refined if refined_cost <= initial_cost else initial
+    train_predictions = [
+        predict(estimated, train, cache, simulate)
+        for train, cache in zip(trains, caches)
+    ]
+    best_trajectories = [simulate(train["trial"], estimated) for train in trains]
     fitting_seconds = time.perf_counter() - started
 
-    # Plot only the final selected candidate, using the training force schedule.
-    if config["simulator"] == "mujoco":
-        from models.cube_mujoco import plot_velocity
-        best_trajectory = simulate(train["trial"], estimated)
-        plot_velocity(
-            best_trajectory["t"], best_trajectory["v"],
-            mass=float(estimated[0]), friction=float(estimated[1]),
-        )
-
-    # Neither test measurements nor ground truth participate in fitting.
-    test = load_data(output / "test_observations.npz")
-    test_initial = observe_positions(simulate(test["trial"], initial), test["times"])
-    test_prediction = observe_positions(simulate(test["trial"], estimated), test["times"])
     truth = None
     if (output / "truth.npz").exists():
         with np.load(output / "truth.npz", allow_pickle=False) as data:
@@ -142,21 +154,38 @@ def fit(config, simulate, version):
     summary = {
         "simulator": config["simulator"], "simulator_version": version,
         "estimated": parameter_values(estimated), "initial": parameter_values(initial),
-        "fitting_seconds_including_grid": fitting_seconds,
-        "actual_training_rollouts": len(cache), "residual_requests": requests,
+        "fitted_parameters": ["mass_kg", "friction"] if fit_mass else ["friction"],
+        "fixed_parameters": {} if fit_mass else {"mass_kg": float(initial[0])},
+        "initial_state_source": "saved per-trial configured ground truth (baseline)",
+        "observed_position_rmse_cm": {
+            "estimated": position_rmse_cm(
+                np.concatenate(train_predictions),
+                np.concatenate([train["positions"] for train in trains]),
+            ),
+        },
+        "fitting_seconds": fitting_seconds,
+        "actual_training_rollouts": sum(len(cache) for cache in caches) + len(trains),
+        "residual_requests": requests,
     }
 
-    predictions = {
-        "train_times": train["times"], "train_initial": initial_prediction,
-        "train_estimated": train_prediction, 
-        "grid_masses": masses, "grid_frictions": frictions, "grid_position_rmse_cm": grid,
-    }
+    predictions = {}
+    for name, train, initial_prediction, train_prediction in zip(
+        names, trains, initial_predictions, train_predictions
+    ):
+        predictions.update({
+            f"{name}_times": train["times"], f"{name}_initial": initial_prediction,
+            f"{name}_estimated": train_prediction,
+        })
 
     save_config(output / "fit_config.yaml", config)
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
     np.savez(output / "fit_predictions.npz", **predictions)
-    plot_results(output, "train": train, predictions, truth)
-    print(f"Estimated: mass={estimated[0]:.4f} kg, friction={estimated[1]:.4f}")
+    for name, train, trajectory in zip(names, trains, best_trajectories):
+        plot_results(output, train, predictions, truth, trajectory, estimated, name)
+    if fit_mass:
+        print(f"Estimated: mass={estimated[0]:.4f} kg, friction={estimated[1]:.4f}")
+    else:
+        print(f"Estimated: friction={estimated[1]:.4f} | mass fixed={estimated[0]:.4f} kg")
     print(
         f"Position RMSE: {summary['observed_position_rmse_cm']['estimated']:.3f} cm"
     )
@@ -166,24 +195,6 @@ def fit(config, simulate, version):
     )
     print(f"Results: {output}")
 
-def plot_results(output, datasets, predictions, truth):
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), constrained_layout=True)
-    for ax, name, title in zip(axes, ("train", "test"), ("Fitting trial", "Test trial")):
-        data = datasets[name]
-        times = data["times"]
-        ax.axvspan(data["trial"].start, data["trial"].end,
-                   color="grey", alpha=.12, label="Known force active")
-        ax.scatter(times, data["positions"][:, 0], s=12, c="black", label="Position observations")
-        ax.plot(times, predictions[f"{name}_estimated"][:, 0],
-                color="tab:orange", label="Estimated model")
-        if truth is not None:
-            ax.plot(times, truth[name][:, 0], ":", color="tab:green", label="Ground truth")
-        ax.set(title=title, xlabel="Time [s]", ylabel="x position [m]")
-        ax.grid(alpha=.2)
-        ax.legend(fontsize=7)
-    fig.savefig(output / "comparison.png", dpi=180)
-    plt.close(fig)
-
 def main():
     config = load_config()
     module = importlib.import_module(f"models.cube_{config['simulator']}")
@@ -191,16 +202,15 @@ def main():
     def simulate(trial, parameters=None):
         return module.rollout(trial, parameters, config)
 
-    print(f"{config['simulator'].upper()} | {config['action']}")
+    print(f"{config['simulator'].upper()} | {config['trials'].get('motion', 'push')} | {config['action']}")
+
     if config["action"] in ("generate", "run"):
         generate(config, simulate, module.SIMULATOR_VERSION)
 
     if config["action"] in ("fit", "run"):
         fit(config, simulate, module.SIMULATOR_VERSION)
 
-    if config["visualization"]["display"]:
-        from cube_viewer import main as view
-        view(config)
+    view(config)
 
 if __name__ == "__main__":
     main()

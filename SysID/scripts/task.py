@@ -1,0 +1,110 @@
+from dataclasses import asdict, dataclass
+import numpy as np
+from scipy.spatial.transform import Rotation
+from utils import load_config
+
+_DEFAULT = load_config()
+
+@dataclass(frozen=True)
+class Trial:
+    side: float = _DEFAULT["object"]["side"]
+    dt: float = _DEFAULT["simulation"]["dt"]
+    duration: float = _DEFAULT["simulation"]["duration"]
+    force_x: float = _DEFAULT["trials"]["force_x"]
+    start: float = _DEFAULT["trials"]["start"]
+    end: float = _DEFAULT["trials"]["end"]
+    gravity_z: float = _DEFAULT["simulation"]["gravity_z"]
+    motion: str = "push"
+
+    # Choose one initial-state block; keep the other blocks commented.
+    # Positions: m; orientations: extrinsic xyz degrees.
+    # Linear/angular velocities: world-frame m/s and rad/s.
+
+    # 1: Baseline toss
+    initial_position: tuple = (0.0, 0.0, 0.35)
+    initial_orientation_deg: tuple = (0.0, 15.0, 0.0)
+    initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
+    initial_angular_velocity: tuple = (0.0, 50.0, 0.0)
+
+    # 2: Low release without spin, intended to emphasize sliding.
+    # initial_position: tuple = (0.0, 0.0, 0.15)
+    # initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
+    # initial_linear_velocity: tuple = (1.5, 0.0, 0.0)
+    # initial_angular_velocity: tuple = (0.0, 0.0, 0.0)
+
+    # 3: Tilted release with sideways motion and moderate spin.
+    # initial_position: tuple = (0.0, 0.0, 0.25)
+    # initial_orientation_deg: tuple = (20.0, 30.0, 10.0)
+    # initial_linear_velocity: tuple = (0.8, 0.6, 0.5)
+    # initial_angular_velocity: tuple = (3.0, 6.0, 2.0)
+
+    def __post_init__(self):
+        if self.motion not in ("push", "toss"):
+            raise ValueError("trials.motion must be push or toss.")
+
+    @classmethod
+    def from_dict(cls, values):
+        values = dict(values)
+        values.setdefault("gravity_z", -9.81)
+        return cls(**values)
+
+    def initial_state(self):
+        """Return position + xyzw quaternion, and world-frame linear/angular velocity."""
+        if self.motion == "push":
+            q = np.array([0.0, 0.0, self.side / 2, 0.0, 0.0, 0.0, 1.0])
+            return q, np.zeros(6)
+
+        vectors = [np.asarray(value, dtype=float) for value in (
+            self.initial_position, self.initial_orientation_deg,
+            self.initial_linear_velocity, self.initial_angular_velocity,
+        )]
+        if any(value.shape != (3,) or not np.isfinite(value).all() for value in vectors):
+            raise ValueError("Toss position, orientation and velocities must be finite 3-vectors.")
+        position, angles, linear, angular = vectors
+        rotation = Rotation.from_euler("xyz", angles, degrees=True)
+        lowest_corner = position[2] - self.side / 2 * np.abs(rotation.as_matrix()[2]).sum()
+        if lowest_corner <= 0:
+            raise ValueError("A toss must start with the entire cube above the floor.")
+        return np.r_[position, rotation.as_quat()], np.r_[linear, angular]
+
+    def force(self, t):
+        # The toss starts at release; gravity and contact act without an applied force.
+        if self.motion == "toss":
+            return np.zeros(3)
+        return np.array([
+            self.force_x if self.start <= t < self.end else 0.0, 0.0, 0.0,
+        ])
+
+    def to_dict(self):
+        return asdict(self)
+
+def trials_from_config(config):
+    values = dict(config["trials"])
+    states = values.pop("initial_states", [{}])
+    if not isinstance(states, list) or not states:
+        raise ValueError("trials.initial_states must be a nonempty list.")
+    allowed = {
+        "initial_position", "initial_orientation_deg",
+        "initial_linear_velocity", "initial_angular_velocity",
+    }
+    if any(not isinstance(state, dict) or set(state) - allowed for state in states):
+        raise ValueError("Each initial state may only override position, orientation and velocities.")
+    # Push retains its original resting state and known force pulse.
+    if values.get("motion", "push") == "push":
+        states = [{}]
+    return [
+        Trial(side=config["object"]["side"], **config["simulation"], **(values | state))
+        for state in states
+    ]
+
+def trial_from_config(config):
+    return trials_from_config(config)[0]
+
+def observe_positions(trajectory, times):
+    times = np.asarray(times)
+    if np.any(times < trajectory["t"][0]) or np.any(times > trajectory["t"][-1]):
+        raise ValueError("Observation times are outside the simulated trajectory.")
+    return np.column_stack([
+        np.interp(times, trajectory["t"], trajectory["q"][:, axis])
+        for axis in range(3)
+    ])
