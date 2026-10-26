@@ -65,7 +65,7 @@ def make_simulator(parameters=None, trial=None, config=None):
 
     return model, sim
 
-def rollout(trial, parameters=None, config=None):
+def rollout(trial, parameters=None, config=None, record_forces=False):
     model, sim = make_simulator(parameters, trial, config)
     q, v_world = trial.initial_state()
     rotation = pin.Quaternion(q[3:7]).toRotationMatrix()
@@ -77,6 +77,7 @@ def rollout(trial, parameters=None, config=None):
     qs = np.empty((steps + 1, model.nq))
     vs = np.empty((steps + 1, model.nv))
     forces = np.zeros((steps, 3))
+    contact_forces = np.zeros((steps, 3)) if record_forces else None
     qs[0], vs[0] = q, v
     tau = np.zeros(model.nv)
 
@@ -89,7 +90,13 @@ def rollout(trial, parameters=None, config=None):
         tau[:3] = rotation.T @ force_world
         tau[3:] = 0.0
         sim.step(q, v, tau, trial.dt)
+        if record_forces:
+            # Net contact force in Newtons; free-flyer generalized forces are local.
+            contact_forces[k] = rotation @ sim.tau_constraints[:3]
         q, v = sim.qnew.copy(), sim.vnew.copy()
         qs[k + 1], vs[k + 1], forces[k] = q, v, force_world
 
-    return {"t": times, "q": qs, "v": vs, "forces_world": forces}
+    trajectory = {"t": times, "q": qs, "v": vs, "forces_world": forces}
+    if record_forces:
+        trajectory["contact_forces_world"] = contact_forces
+    return trajectory

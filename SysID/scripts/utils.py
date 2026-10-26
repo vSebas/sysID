@@ -147,8 +147,9 @@ def plot_results(output, train, predictions, truth, trajectory, parameters, name
     grid = fig.add_gridspec(2, 3)
     position_axes = [fig.add_subplot(grid[0, axis]) for axis in range(3)]
     orientation_ax = fig.add_subplot(grid[1, 0])
-    velocity_ax = fig.add_subplot(grid[1, 1:])
-    axes = [*position_axes, orientation_ax, velocity_ax]
+    velocity_ax = fig.add_subplot(grid[1, 1])
+    friction_ax = fig.add_subplot(grid[1, 2])
+    axes = [*position_axes, orientation_ax, velocity_ax, friction_ax]
     mass, friction = parameters
     mass_label = "mass fixed" if train["trial"].motion == "toss" else "mass"
     friction_label = f"Friction: estimated={friction:.6g}"
@@ -198,6 +199,15 @@ def plot_results(output, train, predictions, truth, trajectory, parameters, name
     velocity_ax.set(title="Best model velocity (world frame)",
                     ylabel="Linear velocity [m/s]")
     velocity_ax.legend(fontsize=7)
+    # The floor is horizontal: tangential contact force is its world x/y part.
+    tangential = trajectory["contact_forces_world"][:, :2]
+    force_times = trajectory["t"][:-1]
+    for axis, label in enumerate(("Fx", "Fy")):
+        friction_ax.plot(force_times, tangential[:, axis], label=label)
+    friction_ax.plot(force_times, np.linalg.norm(tangential, axis=1),
+                     color="black", linestyle=":", label="Magnitude")
+    friction_ax.set(title="Best model friction force (world)", ylabel="Net tangential force [N]")
+    friction_ax.legend(fontsize=7)
     filename = "comparison.png" if name == "train" else f"comparison_{name}.png"
     fig.savefig(output / filename, dpi=180)
     plt.close(fig)

@@ -53,7 +53,7 @@ def make_simulator(parameters=None, trial=None, config=None):
     return model, data
 
 
-def rollout(trial, parameters=None, config=None):
+def rollout(trial, parameters=None, config=None, record_forces=False):
     """Fresh simulator per candidate; state arrays use MuJoCo conventions."""
     model, data = make_simulator(parameters, trial, config)
     steps = round(trial.duration / trial.dt)
@@ -61,6 +61,7 @@ def rollout(trial, parameters=None, config=None):
     qs = np.empty((steps + 1, model.nq))
     vs = np.empty((steps + 1, model.nv))
     forces = np.empty((steps, 3))
+    contact_forces = np.zeros((steps, 3)) if record_forces else None
     qs[0], vs[0] = data.qpos, data.qvel
     cube_id = model.body("cube").id
     for k in range(steps):
@@ -68,6 +69,12 @@ def rollout(trial, parameters=None, config=None):
         data.xfrc_applied[:] = 0.0
         data.xfrc_applied[cube_id, :3] = force_world
         mujoco.mj_step(model, data)
+        if record_forces:
+            # Only cube-floor constraints; free-joint translation uses world axes.
+            contact_forces[k] = data.qfrc_constraint[:3]
         qs[k + 1], vs[k + 1], forces[k] = data.qpos, data.qvel, force_world
 
-    return {"t": times, "q": qs, "v": vs, "forces_world": forces}
+    trajectory = {"t": times, "q": qs, "v": vs, "forces_world": forces}
+    if record_forces:
+        trajectory["contact_forces_world"] = contact_forces
+    return trajectory

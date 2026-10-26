@@ -155,7 +155,7 @@ def fit(config, simulate, version):
         predict(estimated, train, cache, simulate)
         for train, cache in zip(trains, caches)
     ]
-    best_trajectories = [simulate(train["trial"], estimated) for train in trains]
+    best_trajectories = [simulate(train["trial"], estimated, record_forces=True) for train in trains]
     fitting_seconds = time.perf_counter() - started
 
     truth = None
@@ -196,12 +196,14 @@ def fit(config, simulate, version):
         "optimizer_parameters": result.history_x,
         "optimizer_cost": result.history_cost,
     }
-    for name, train, initial_prediction, train_prediction in zip(
-        names, trains, initial_predictions, train_predictions
+    for name, train, initial_prediction, train_prediction, trajectory in zip(
+        names, trains, initial_predictions, train_predictions, best_trajectories
     ):
         predictions.update({
             f"{name}_times": train["times"], f"{name}_initial": initial_prediction,
             f"{name}_estimated": train_prediction,
+            f"{name}_force_times": trajectory["t"][:-1],
+            f"{name}_contact_forces_world": trajectory["contact_forces_world"],
         })
 
     fit_output = fit_output_path(config)
@@ -231,8 +233,8 @@ def main():
     config = load_config()
     module = importlib.import_module(f"models.cube_{config['simulator']}")
 
-    def simulate(trial, parameters=None):
-        return module.rollout(trial, parameters, config)
+    def simulate(trial, parameters=None, record_forces=False):
+        return module.rollout(trial, parameters, config, record_forces=record_forces)
 
     print(f"{config['simulator'].upper()} | {config['trials'].get('motion', 'push')} | {config['action']}")
 
