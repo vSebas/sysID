@@ -20,23 +20,29 @@ class Trial:
     # Positions: m; orientations: extrinsic xyz degrees.
     # Linear/angular velocities: world-frame m/s and rad/s.
 
-    # 1: Baseline toss
-    initial_position: tuple = (0.0, 0.0, 0.35)
-    initial_orientation_deg: tuple = (0.0, 15.0, 0.0)
-    initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
-    initial_angular_velocity: tuple = (0.0, 50.0, 0.0)
+    # toss
+    # initial_position: tuple = (0.0, 0.0, 0.35)
+    # initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
+    # initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
+    # initial_angular_velocity: tuple = (0.0, 50.0, 0.0)
 
-    # 2: Low release without spin, intended to emphasize sliding.
+    # low release without spin, more sliding
     # initial_position: tuple = (0.0, 0.0, 0.15)
     # initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
     # initial_linear_velocity: tuple = (1.5, 0.0, 0.0)
     # initial_angular_velocity: tuple = (0.0, 0.0, 0.0)
 
-    # 3: Tilted release with sideways motion and moderate spin.
-    # initial_position: tuple = (0.0, 0.0, 0.25)
-    # initial_orientation_deg: tuple = (20.0, 30.0, 10.0)
-    # initial_linear_velocity: tuple = (0.8, 0.6, 0.5)
-    # initial_angular_velocity: tuple = (3.0, 6.0, 2.0)
+    initial_position: tuple = (0.0, 0.0, 0.1)
+    initial_orientation_deg: tuple = (45.0, 45.0, 0.0)
+    initial_linear_velocity: tuple = (1.0, 0.0, 2.0)
+    initial_angular_velocity: tuple = (0.0, 40.0, 0.0)
+    
+    # spin on vertex
+    # initial_position: tuple = (0.0, 0.0, 0.1)
+    # initial_orientation_deg: tuple = (45.0, 45.0, 0.0)
+    # initial_linear_velocity: tuple = (0.0, 0.0, 1.0)
+    # initial_angular_velocity: tuple = (0.0, 0.0, 10.0)
+    
 
     def __post_init__(self):
         if self.motion not in ("push", "toss"):
