@@ -118,5 +118,7 @@ def observe_poses(trajectory, times, simulator):
     return np.column_stack((positions, orientations))
 
 def orientation_error(predicted, observed):
-    # Relative rotation vectors in radians; q and -q give the same error
+    # Compute the rotation vector that rotates the predicted orientation to the observed orientation.
+    # The optimizer will minimize the sum of squares of these residuals.
+    # The rotation vector is the axis of rotation multiplied by the angle of rotation in radians.
     return (Rotation.from_quat(observed).inv() * Rotation.from_quat(predicted)).as_rotvec()

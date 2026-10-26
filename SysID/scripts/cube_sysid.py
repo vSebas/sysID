@@ -90,12 +90,14 @@ def predict(parameters, train, cache, simulate):
     return cache[key]
 
 def residual(parameters, train, cache, simulate):
-    scale = train["sigma"] if train["sigma"] > 0 else 0.001
+    """
+    Compute the residuals between predicted and observed positions and orientations.
+    The optimizer will minimize the sum of squares of these residuals.
+    """
     prediction = predict(parameters, train, cache, simulate)
-    rotation_scale = train["sigma_orientation"] if train["sigma_orientation"] > 0 else np.deg2rad(0.1)
     return np.column_stack((
-        (prediction[:, :3] - train["positions"]) / scale,
-        orientation_error(prediction[:, 3:], train["orientations"]) / rotation_scale,
+        (prediction[:, :3] - train["positions"]) / train["sigma"],
+        orientation_error(prediction[:, 3:], train["orientations"]) / train["sigma_orientation"],
     )).ravel()
 
 def fit(config, simulate, version):
@@ -146,9 +148,8 @@ def fit(config, simulate, version):
 
     result = optimize(
         objective, initial[active], bounds[:, active], options,
-        x_scale=np.array([1.0, 0.3])[active],
     )
-    # Least squares returns its accepted endpoint; CEM returns its best sampled candidate.
+    # Least squares returns its accepted endpoint; sampling methods return their best candidate.
     estimated = expand(result.x, initial, active)
     train_predictions = [
         predict(estimated, train, cache, simulate)
@@ -165,6 +166,7 @@ def fit(config, simulate, version):
     summary = {
         "simulator": config["simulator"], "simulator_version": version,
         "optimizer": result.method, "parameter_evaluations": int(result.nfev),
+        "objective_cost": float(result.cost),
         "optimizer_success": bool(result.success), "optimizer_message": str(result.message),
         "estimated": parameter_values(estimated), "initial": parameter_values(initial),
         "fitted_parameters": ["mass_kg", "friction"] if fit_mass else ["friction"],
@@ -223,6 +225,7 @@ def fit(config, simulate, version):
         + str(result.message)
     )
     print(f"Results: {fit_output}")
+    return summary
 
 def main():
     config = load_config()

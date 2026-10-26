@@ -15,7 +15,7 @@ from optimizers import optimize
 class OptimizerTests(unittest.TestCase):
     def test_shared_bounded_objective(self):
         target = np.array([1.2, 0.4])
-        for method, tolerance in (("least_squares", 1e-6), ("cem", 0.01)):
+        for method, tolerance, budget in (("least_squares", 1e-6, 180), ("cem", 0.01, 180), ("differential_evolution", 0.02, 180), ("bo", 0.05, 40), ("cma_es", 0.02, 180)):
             with self.subTest(method=method):
                 calls = []
 
@@ -26,31 +26,32 @@ class OptimizerTests(unittest.TestCase):
 
                 result = optimize(
                     residual, [0.7, 0.15], ([0.4, 0.05], [2.0, 1.0]),
-                    {"optimizer": method, "max_evaluations": 180, "seed": 2},
+                    {"optimizer": method, "max_evaluations": budget, "seed": 2},
                 )
                 np.testing.assert_allclose(result.x, target, atol=tolerance)
-                self.assertLessEqual(len(calls), 180)
+                self.assertLessEqual(len(calls), budget)
                 self.assertEqual(result.nfev, len(calls))
                 for x in calls:
                     self.assertTrue(np.all(x >= [0.4, 0.05]))
                     self.assertTrue(np.all(x <= [2.0, 1.0]))
                 self.assertAlmostEqual(result.cost, .5 * float(result.fun @ result.fun))
 
-    def test_cem_budget_counts_candidates(self):
-        for budget in (1, 2, 5):
-            calls = []
-            def residual(x):
-                calls.append(x.copy())
-                return x - [.8, .6]
-            result = optimize(
-                residual, [.1, .2], ([0., 0.], [1., 1.]),
-                {"optimizer": "cem", "max_evaluations": budget},
-            )
-            self.assertEqual(result.nfev, budget)
-            self.assertEqual(len(calls), budget)
-            self.assertFalse(result.success)
-            costs = [np.sum((x - [.8, .6]) ** 2) for x in calls]
-            self.assertAlmostEqual(2 * result.cost, min(costs))
+    def test_sampling_budget_counts_candidates(self):
+        for method in ("cem", "differential_evolution", "bo", "cma_es"):
+            for budget in (1, 2, 5):
+                calls = []
+                def residual(x):
+                    calls.append(x.copy())
+                    return x - [.8, .6]
+                result = optimize(
+                    residual, [.1, .2], ([0., 0.], [1., 1.]),
+                    {"optimizer": method, "max_evaluations": budget},
+                )
+                self.assertEqual(result.nfev, budget)
+                self.assertEqual(len(calls), budget)
+                self.assertFalse(result.success)
+                costs = [np.sum((x - [.8, .6]) ** 2) for x in calls]
+                self.assertAlmostEqual(2 * result.cost, min(costs))
 
     def test_least_squares_counts_extra_derivative_calls(self):
         calls = []
@@ -87,24 +88,25 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual(result.history_cost.min(), 0)
         self.assertEqual(result.history_x.shape, (result.nfev, 1))
 
-    def test_cem_reproducible_and_single_parameter(self):
-        def run():
-            return optimize(
-                lambda x: np.array([x[0] - .75]),
-                [.15], ([.05], [1.]),
-                {"optimizer": "cem", "seed": 42, "max_evaluations": 100},
-            )
-        first, second = run(), run()
-        np.testing.assert_array_equal(first.x, second.x)
-        self.assertEqual(first.nfev, second.nfev)
-        self.assertAlmostEqual(first.x[0], .75, delta=.005)
+    def test_sampling_reproducible_and_single_parameter(self):
+        for method in ("cem", "differential_evolution", "bo", "cma_es"):
+            def run():
+                return optimize(
+                    lambda x: np.array([x[0] - .75]),
+                    [.15], ([.05], [1.]),
+                    {"optimizer": method, "seed": 42, "max_evaluations": 25 if method == "bo" else 100},
+                )
+            first, second = run(), run()
+            np.testing.assert_array_equal(first.x, second.x)
+            self.assertEqual(first.nfev, second.nfev)
+            self.assertAlmostEqual(first.x[0], .75, delta=.005)
 
     def test_boundary_optimum_keeps_best_candidate(self):
-        for method in ("least_squares", "cem"):
+        for method in ("least_squares", "cem", "differential_evolution", "bo", "cma_es"):
             with self.subTest(method=method):
                 result = optimize(
                     lambda x: x - 2, [0.0], ([0.], [1.]),
-                    {"optimizer": method, "max_evaluations": 150},
+                    {"optimizer": method, "max_evaluations": 40 if method == "bo" else 150},
                 )
                 self.assertGreater(result.x[0], .99)
                 self.assertLessEqual(result.x[0], 1.)
