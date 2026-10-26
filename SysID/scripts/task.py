@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 import numpy as np
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 from utils import load_config
 
 _DEFAULT = load_config()
@@ -21,10 +21,10 @@ class Trial:
     # Linear/angular velocities: world-frame m/s and rad/s.
 
     # toss
-    # initial_position: tuple = (0.0, 0.0, 0.35)
-    # initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
-    # initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
-    # initial_angular_velocity: tuple = (0.0, 50.0, 0.0)
+    initial_position: tuple = (0.0, 0.0, 0.35)
+    initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
+    initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
+    initial_angular_velocity: tuple = (0.0, 50.0, 0.0)
 
     # low release without spin, more sliding
     # initial_position: tuple = (0.0, 0.0, 0.15)
@@ -32,17 +32,16 @@ class Trial:
     # initial_linear_velocity: tuple = (1.5, 0.0, 0.0)
     # initial_angular_velocity: tuple = (0.0, 0.0, 0.0)
 
-    initial_position: tuple = (0.0, 0.0, 0.1)
-    initial_orientation_deg: tuple = (45.0, 45.0, 0.0)
-    initial_linear_velocity: tuple = (1.0, 0.0, 2.0)
-    initial_angular_velocity: tuple = (0.0, 40.0, 0.0)
+    # initial_position: tuple = (0.0, 0.0, 0.1)
+    # initial_orientation_deg: tuple = (45.0, 45.0, 0.0)
+    # initial_linear_velocity: tuple = (1.0, 0.0, 2.0)
+    # initial_angular_velocity: tuple = (0.0, 40.0, 0.0)
     
     # spin on vertex
     # initial_position: tuple = (0.0, 0.0, 0.1)
     # initial_orientation_deg: tuple = (45.0, 45.0, 0.0)
     # initial_linear_velocity: tuple = (0.0, 0.0, 1.0)
     # initial_angular_velocity: tuple = (0.0, 0.0, 10.0)
-    
 
     def __post_init__(self):
         if self.motion not in ("push", "toss"):
@@ -106,11 +105,18 @@ def trials_from_config(config):
 def trial_from_config(config):
     return trials_from_config(config)[0]
 
-def observe_positions(trajectory, times):
+def observe_poses(trajectory, times, simulator):
+    # Sample position and xyzw quaternion at observation timestamps
     times = np.asarray(times)
-    if np.any(times < trajectory["t"][0]) or np.any(times > trajectory["t"][-1]):
-        raise ValueError("Observation times are outside the simulated trajectory.")
-    return np.column_stack([
+    positions = np.column_stack([
         np.interp(times, trajectory["t"], trajectory["q"][:, axis])
         for axis in range(3)
     ])
+    columns = [4, 5, 6, 3] if simulator == "mujoco" else [3, 4, 5, 6]
+    rotations = Rotation.from_quat(trajectory["q"][:, columns])
+    orientations = Slerp(trajectory["t"], rotations)(times).as_quat()
+    return np.column_stack((positions, orientations))
+
+def orientation_error(predicted, observed):
+    # Relative rotation vectors in radians; q and -q give the same error
+    return (Rotation.from_quat(observed).inv() * Rotation.from_quat(predicted)).as_rotvec()

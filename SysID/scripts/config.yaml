@@ -4,7 +4,7 @@ action: run        # generate, fit, run
 object:
   side: 0.10       # meters
   mass: 1.0        # kg
-  friction: 0.75   # Coulomb coefficient
+  friction: 0.5    # Coulomb coefficient
 
 simulation:
   dt: 0.001
@@ -22,9 +22,16 @@ trials:
 observations:
   hz: 30.0
   noise_cm: 1.0   # cm; Gaussian standard deviation per position coordinate
+  noise_deg: 1.0  # degrees; standard deviation per rotation-vector component
   seed: 0
 
 estimation:
+  optimizer: least_squares  # least_squares or cem; same objective and bounds
+  max_evaluations: 100  # CEM candidates; least squares allows extra Jacobian evaluations
+  seed: 0  # CEM sampling; independent of observation noise
+  cem:
+    population_size: 16
+    elite_count: 4  # best candidates used to update the sa mpling distribution
   initial_mass: 0.7  # push only; toss fixes mass to object.mass
   initial_friction: 0.15
   mass_bounds: [0.4, 2.0]  # push only
@@ -36,7 +43,7 @@ visualization:
   fps: 60.0
   zoom: 3.0
 
-# Relative to the working directory.
+# Roots relative to the working directory; motion/true-friction/optimizer folders are added automatically.
 output:
   demo: results/mujoco_demo/trajectory.npz
   simple: results/cube

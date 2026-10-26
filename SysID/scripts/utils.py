@@ -23,6 +23,15 @@ def load_config(path=DEFAULT_CONFIG):
 def output_path(value):
     return Path(value)
 
+def dataset_output_path(config):
+    motion = config["trials"].get("motion", "push")
+    friction = f"friction_{float(config['object']['friction'])}"
+    return output_path(config["output"][config["simulator"]]) / motion / friction
+
+def fit_output_path(config):
+    optimizer = config["estimation"].get("optimizer", "least_squares")
+    return dataset_output_path(config) / optimizer
+
 def save_config(path, values):
     Path(path).write_text(yaml.safe_dump(values, sort_keys=False))
 
@@ -87,7 +96,7 @@ def view(config=None):
     if mode not in ("truth", "initial", "estimated"):
         raise ValueError("Choose parameters: truth/initial/estimated.")
 
-    output = output_path(config["output"][simulator])
+    output = dataset_output_path(config)
     dataset_path = output / "dataset.json"
     metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
     names = metadata.get("trials", ["train"])
@@ -117,9 +126,9 @@ def view(config=None):
                 config["estimation"]["initial_friction"],
             ]
         elif mode == "estimated":
-            summary_path = output / "summary.json"
+            summary_path = fit_output_path(config) / "summary.json"
             if not summary_path.exists():
-                raise FileNotFoundError("Fit this simulator first, or select parameters: truth.")
+                raise FileNotFoundError(f"Fit the selected optimizer first: {summary_path}")
             estimated = json.loads(summary_path.read_text())["estimated"]
             parameters = [estimated["mass_kg"], estimated["friction"]]
         elif (output / "truth.npz").exists():
@@ -128,18 +137,32 @@ def view(config=None):
         module = importlib.import_module(f"models.cube_{simulator}")
         trajectory = module.rollout(trial, parameters, config)
 
-    print(f"Viewing {simulator.upper()} | trial {index} | {mode}")
+    print(f"Viewing {simulator.upper()} | {trial.motion} | trial {index} | {mode}")
     replay(trajectory, trial.side, simulator, visual)
 
 def plot_results(output, train, predictions, truth, trajectory, parameters, name="train"):
-    fig, axes = plt.subplots(2, 2, figsize=(11, 7), constrained_layout=True)
+    from task import orientation_error
+
+    fig = plt.figure(figsize=(13, 7), constrained_layout=True)
+    grid = fig.add_gridspec(2, 3)
+    position_axes = [fig.add_subplot(grid[0, axis]) for axis in range(3)]
+    orientation_ax = fig.add_subplot(grid[1, 0])
+    velocity_ax = fig.add_subplot(grid[1, 1:])
+    axes = [*position_axes, orientation_ax, velocity_ax]
     mass, friction = parameters
     mass_label = "mass fixed" if train["trial"].motion == "toss" else "mass"
+    friction_label = f"Friction: estimated={friction:.6g}"
+    if truth is not None and "friction" in truth:
+        true_friction = float(truth["friction"])
+        error = abs(friction - true_friction)
+        friction_label += f" | true={true_friction:.6g} | absolute error={error:.4g}"
+        if true_friction != 0:
+            friction_label += f" ({100 * error / abs(true_friction):.2f}%)"
     fig.suptitle(
         f"{name} fit | {train['trial'].motion} | {mass_label}={mass:.6g} kg"
-        f" | friction={friction:.6g}"
+        f"\n{friction_label}"
     )
-    for ax in axes.flat:
+    for ax in axes:
         if train["trial"].motion == "push":
             ax.axvspan(train["trial"].start, train["trial"].end,
                        color="grey", alpha=.12, label="Known force active")
@@ -147,7 +170,7 @@ def plot_results(output, train, predictions, truth, trajectory, parameters, name
         ax.grid(alpha=.2)
 
     times = train["times"]
-    for axis, (ax, label) in enumerate(zip(list(axes.flat)[:3], ("x", "y", "z"))):
+    for axis, (ax, label) in enumerate(zip(position_axes, ("x", "y", "z"))):
         ax.scatter(times, train["positions"][:, axis], s=12, c="black",
                    label="Position observations")
         ax.plot(times, predictions[f"{name}_estimated"][:, axis],
@@ -158,7 +181,15 @@ def plot_results(output, train, predictions, truth, trajectory, parameters, name
         ax.set(title=f"Training {label} position", ylabel=f"{label} position [m]")
         ax.legend(fontsize=7)
 
-    velocity_ax = axes[1, 1]
+    angle_errors = orientation_error(predictions[f"{name}_estimated"][:, 3:], train["orientations"])
+    orientation_ax.plot(times, np.rad2deg(np.linalg.norm(angle_errors, axis=1)), label="Estimated model")
+    if truth is not None and name in truth:
+        truth_errors = orientation_error(truth[name][:, 3:], train["orientations"])
+        orientation_ax.plot(times, np.rad2deg(np.linalg.norm(truth_errors, axis=1)),
+                            ":", color="tab:green", label="Ground truth")
+    orientation_ax.set(title="Orientation error vs observations", ylabel="Angle error [deg]")
+    orientation_ax.legend(fontsize=7)
+
     velocities = trajectory["v"][:, :3]
     if train["simulator"] == "simple":
         velocities = Rotation.from_quat(trajectory["q"][:, 3:7]).apply(velocities)
@@ -169,4 +200,36 @@ def plot_results(output, train, predictions, truth, trajectory, parameters, name
     velocity_ax.legend(fontsize=7)
     filename = "comparison.png" if name == "train" else f"comparison_{name}.png"
     fig.savefig(output / filename, dpi=180)
+    plt.close(fig)
+
+
+def plot_friction(output, result, active, truth):
+    """Show best evaluated candidates separately from the optimizer's returned point."""
+    index = active.index(1)
+    friction = result.history_x[:, index]
+    costs = result.history_cost
+    evaluations = np.arange(1, len(costs) + 1)
+    best = np.zeros(len(costs), dtype=int)
+    for i in range(1, len(costs)):
+        best[i] = i if costs[i] < costs[best[i - 1]] else best[i - 1]
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
+    fig.suptitle(f"{result.method} | all evaluated candidates; star = returned result")
+    axes[0].plot(evaluations, friction[best], label="Best cost so far")
+    axes[0].scatter(evaluations[-1], result.x[index], marker="*", s=100, color="black", label="Returned")
+    axes[0].set(title="Friction estimate", xlabel="Parameter evaluation", ylabel="Friction")
+    if truth is not None and "friction" in truth:
+        target = float(truth["friction"])
+        axes[0].axhline(target, color="tab:green", linestyle=":", label="Ground truth")
+        axes[1].plot(evaluations, np.abs(friction[best] - target))
+        axes[1].scatter(evaluations[-1], abs(result.x[index] - target), marker="*", s=100, color="black")
+        axes[1].set(title="Error of best-cost candidate", ylabel="Absolute friction error")
+    else:
+        axes[1].plot(evaluations, costs[best])
+        axes[1].set(title="Best cost so far", ylabel="Weighted pose cost")
+    axes[1].set_xlabel("Parameter evaluation")
+    axes[0].legend(fontsize=8)
+    for ax in axes:
+        ax.grid(alpha=.2)
+    fig.savefig(output / "friction.png", dpi=180)
     plt.close(fig)

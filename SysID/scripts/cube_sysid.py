@@ -2,11 +2,12 @@ import importlib
 import json
 import time
 import numpy as np
+from scipy.spatial.transform import Rotation
 
-from scipy.optimize import least_squares
+from optimizers import optimize
 
-from utils import load_config, output_path, save_config, plot_results, view
-from task import Trial, observe_positions, trials_from_config
+from utils import load_config, dataset_output_path, fit_output_path, save_config, plot_results, plot_friction, view
+from task import Trial, observe_poses, orientation_error, trials_from_config
 
 def load_data(path):
     with np.load(path, allow_pickle=False) as data:
@@ -15,16 +16,19 @@ def load_data(path):
             "trial": Trial.from_dict(json.loads(data["trial_json"].item())),
             "times": data["times"].copy(),
             "positions": data["positions"].copy(),
+            "orientations": data["orientations"].copy(),  # xyzw in both backends
             "sigma": float(data["sigma_position"]),
+            "sigma_orientation": float(data["sigma_orientation"]),  # radians
             "simulator": str(data[label].item()) if label in data.files else "simple",
         }
 
 def generate(config, simulate, version):
-    output = output_path(config["output"][config["simulator"]])
+    output = dataset_output_path(config)
     output.mkdir(parents=True, exist_ok=True)
     observations = config["observations"]
     rng = np.random.default_rng(observations["seed"])
     sigma = observations["noise_cm"] / 100  # cm -> m; physics uses SI units
+    sigma_orientation = np.deg2rad(observations["noise_deg"])
     clean, names = {}, []
 
     for index, trial in enumerate(trials_from_config(config)):
@@ -32,15 +36,19 @@ def generate(config, simulate, version):
         names.append(name)
         trajectory = simulate(trial)
         times = np.arange(int(np.floor(trial.duration * observations["hz"])) + 1) / observations["hz"]
-        positions = observe_positions(trajectory, times)
-        observed = positions + rng.normal(0, sigma, positions.shape)
+        poses = observe_poses(trajectory, times, config["simulator"])
+        positions = poses[:, :3] + rng.normal(0, sigma, poses[:, :3].shape)
+        # Add small local rotations, preserving unit quaternions.
+        rotation_noise = Rotation.from_rotvec(rng.normal(0, sigma_orientation, (len(times), 3)))
+        orientations = (Rotation.from_quat(poses[:, 3:]) * rotation_noise).as_quat()
         np.savez(
             output / f"{name}_observations.npz",
-            times=times, positions=observed, sigma_position=sigma,
+            times=times, positions=positions, orientations=orientations,
+            sigma_position=sigma, sigma_orientation=sigma_orientation,
             trial_json=json.dumps(trial.to_dict()), simulator=config["simulator"],
         )
         np.savez(output / f"{name}_truth_trajectory.npz", **trajectory)
-        clean[name] = positions
+        clean[name] = poses
 
     np.savez(output / "truth.npz", mass=config["object"]["mass"],
              friction=config["object"]["friction"], **clean)
@@ -55,6 +63,10 @@ def generate(config, simulate, version):
 
 def position_rmse_cm(predicted, target):
     return float(100 * np.sqrt(np.mean(np.sum((predicted - target) ** 2, axis=1))))
+
+def orientation_rmse_deg(predicted, target):
+    errors = orientation_error(predicted, target)
+    return float(np.rad2deg(np.sqrt(np.mean(np.sum(errors ** 2, axis=1)))))
 
 def errors(initial, estimated, target):
     return {
@@ -74,16 +86,20 @@ def predict(parameters, train, cache, simulate):
     key = tuple(float(value) for value in parameters)
     if key not in cache:
         trajectory = simulate(train["trial"], parameters)
-        cache[key] = observe_positions(trajectory, train["times"])
+        cache[key] = observe_poses(trajectory, train["times"], train["simulator"])
     return cache[key]
 
 def residual(parameters, train, cache, simulate):
     scale = train["sigma"] if train["sigma"] > 0 else 0.001
     prediction = predict(parameters, train, cache, simulate)
-    return ((prediction - train["positions"]) / scale).ravel()
+    rotation_scale = train["sigma_orientation"] if train["sigma_orientation"] > 0 else np.deg2rad(0.1)
+    return np.column_stack((
+        (prediction[:, :3] - train["positions"]) / scale,
+        orientation_error(prediction[:, 3:], train["orientations"]) / rotation_scale,
+    )).ravel()
 
 def fit(config, simulate, version):
-    output = output_path(config["output"][config["simulator"]])
+    output = dataset_output_path(config)
     dataset_path = output / "dataset.json"
     metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
     # The saved manifest determines which trials belong to this dataset.
@@ -124,21 +140,16 @@ def fit(config, simulate, version):
         predict(initial, train, cache, simulate)
         for train, cache in zip(trains, caches)
     ]
-    initial_cost = float(np.sum(objective(initial[active]) ** 2))
     print(f"Using {len(trains)} training trial(s).")
     print("Fitting mass and friction..." if fit_mass else
           f"Fitting friction (mass fixed at {initial[0]:.4f} kg)...", flush=True)
 
-    result = least_squares(
-        objective, initial[active],
-        bounds=bounds[:, active], jac="3-point",
-        diff_step=0.01, x_scale=np.array([1.0, 0.3])[active],
-        ftol=1e-8, xtol=1e-8, gtol=1e-8,
+    result = optimize(
+        objective, initial[active], bounds[:, active], options,
+        x_scale=np.array([1.0, 0.3])[active],
     )
-
-    refined = expand(result.x, initial, active)
-    refined_cost = float(np.sum(result.fun ** 2))
-    estimated = refined if refined_cost <= initial_cost else initial
+    # Least squares returns its accepted endpoint; CEM returns its best sampled candidate.
+    estimated = expand(result.x, initial, active)
     train_predictions = [
         predict(estimated, train, cache, simulate)
         for train, cache in zip(trains, caches)
@@ -153,14 +164,22 @@ def fit(config, simulate, version):
 
     summary = {
         "simulator": config["simulator"], "simulator_version": version,
+        "optimizer": result.method, "parameter_evaluations": int(result.nfev),
+        "optimizer_success": bool(result.success), "optimizer_message": str(result.message),
         "estimated": parameter_values(estimated), "initial": parameter_values(initial),
         "fitted_parameters": ["mass_kg", "friction"] if fit_mass else ["friction"],
         "fixed_parameters": {} if fit_mass else {"mass_kg": float(initial[0])},
         "initial_state_source": "saved per-trial configured ground truth (baseline)",
         "observed_position_rmse_cm": {
             "estimated": position_rmse_cm(
-                np.concatenate(train_predictions),
+                np.concatenate(train_predictions)[:, :3],
                 np.concatenate([train["positions"] for train in trains]),
+            ),
+        },
+        "observed_orientation_rmse_deg": {
+            "estimated": orientation_rmse_deg(
+                np.concatenate(train_predictions)[:, 3:],
+                np.concatenate([train["orientations"] for train in trains]),
             ),
         },
         "fitting_seconds": fitting_seconds,
@@ -168,7 +187,13 @@ def fit(config, simulate, version):
         "residual_requests": requests,
     }
 
-    predictions = {}
+    if "optimality" in result:
+        summary["optimality"] = float(result.optimality)
+
+    predictions = {
+        "optimizer_parameters": result.history_x,
+        "optimizer_cost": result.history_cost,
+    }
     for name, train, initial_prediction, train_prediction in zip(
         names, trains, initial_predictions, train_predictions
     ):
@@ -177,23 +202,27 @@ def fit(config, simulate, version):
             f"{name}_estimated": train_prediction,
         })
 
-    save_config(output / "fit_config.yaml", config)
-    (output / "summary.json").write_text(json.dumps(summary, indent=2))
-    np.savez(output / "fit_predictions.npz", **predictions)
+    fit_output = fit_output_path(config)
+    fit_output.mkdir(parents=True, exist_ok=True)
+    save_config(fit_output / "fit_config.yaml", config)
+    (fit_output / "summary.json").write_text(json.dumps(summary, indent=2))
+    np.savez(fit_output / "fit_predictions.npz", **predictions)
     for name, train, trajectory in zip(names, trains, best_trajectories):
-        plot_results(output, train, predictions, truth, trajectory, estimated, name)
+        plot_results(fit_output, train, predictions, truth, trajectory, estimated, name)
+    plot_friction(fit_output, result, active, truth)
     if fit_mass:
         print(f"Estimated: mass={estimated[0]:.4f} kg, friction={estimated[1]:.4f}")
     else:
         print(f"Estimated: friction={estimated[1]:.4f} | mass fixed={estimated[0]:.4f} kg")
     print(
-        f"Position RMSE: {summary['observed_position_rmse_cm']['estimated']:.3f} cm"
+        f"RMSE: position={summary['observed_position_rmse_cm']['estimated']:.3f} cm"
+        f" | orientation={summary['observed_orientation_rmse_deg']['estimated']:.3f} deg"
     )
     print(
-        f"Fit: {fitting_seconds:.1f} s | "
-        + ("converged" if result.success else f"stopped: {result.message}")
+        f"Fit ({result.method}): {fitting_seconds:.1f} s | {result.nfev} evaluations | "
+        + str(result.message)
     )
-    print(f"Results: {output}")
+    print(f"Results: {fit_output}")
 
 def main():
     config = load_config()
