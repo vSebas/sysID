@@ -1,0 +1,35 @@
+# One command runs tuning, freezes settings, then evaluates fresh noise.
+output: results/toss_0.5
+reference_run: results/toss_0.5/0 - PREVIOUS RESULTS/cem_motion
+max_evaluations: 100
+job_timeout_minutes: 8
+motions: [fast_flip, slow_flip, sliding_toss, tilted_3d]
+
+tuning:
+  max_minutes: 30                 # cap, not a target runtime
+  motions: [fast_flip, tilted_3d]
+  observation_seeds: [0, 1]       # existing observations
+  optimizer_seeds: [0]            # noise mattered more than search seed
+  settings:
+    least_squares:
+      - {name: default, diff_step: null, initial_friction: 0.15}
+      - {name: step005, diff_step: 0.005, initial_friction: 0.15}
+      - {name: step02, diff_step: 0.02, initial_friction: 0.15}
+      - {name: step05, diff_step: 0.05, initial_friction: 0.15}
+      - {name: alternate_start, diff_step: 0.02, initial_friction: 0.75}
+    cem:
+      - {name: baseline, population_size: 64, elite_fraction: 0.25}
+      - {name: smaller_population, population_size: 32, elite_fraction: 0.25}
+      - {name: more_selective, population_size: 32, elite_fraction: 0.125}
+    cma_es:
+      - {name: baseline, sigma0: 0.3}
+      - {name: smaller_step, sigma0: 0.1}
+      - {name: larger_population, sigma0: 0.3, population_size: 8}
+    bo:
+      - {name: baseline, n_initial_points: 10}
+      - {name: more_initial_exploration, n_initial_points: 20}
+
+comparison:
+  max_minutes: 90
+  observation_seeds: [10, 11, 12]  # fresh noise on saved clean trajectories
+  optimizer_seeds: [0, 1, 2]      # LS is deterministic: run only seed 0

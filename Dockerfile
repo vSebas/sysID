@@ -111,8 +111,8 @@ WORKDIR /opt/src/Simple
 # Load the bindings and exercise construction plus one forward simulation step.
 RUN python -c 'import numpy as np, pinocchio as pin, simple; assert simple.__file__.startswith("/opt/conda/envs/simple/"), simple.__file__; model = pin.buildSampleModelManipulator(); geom = pin.buildSampleGeometryModelManipulator(model); sim = simple.Simulator(model, geom); sim.step(pin.neutral(model), np.zeros(model.nv), np.zeros(model.nv), 0.001); assert np.isfinite(sim.qnew).all() and np.isfinite(sim.vnew).all(); print("SIMPLE forward-step smoke check passed:", simple.__file__)'
 # Python runtime dependencies belong in the image, after compiled layers.
-RUN python -m pip install --no-cache-dir --only-binary=:all: meshcat matplotlib typed-argument-parser PyYAML mujoco==3.16.0 scikit-optimize==0.10.2 scikit-learn==1.5.2 cma==4.5.0 && \
-    python -c 'import numpy as np, pinocchio, simple, meshcat, matplotlib, tap, mujoco, skopt, cma; from pinocchio.visualize import MeshcatVisualizer; assert np.__version__ == "2.2.6", np.__version__; print("Visualization imports passed")' && \
+RUN python -m pip install --no-cache-dir --only-binary=:all: meshcat matplotlib typed-argument-parser PyYAML mujoco==3.16.0 scikit-optimize==0.10.2 scikit-learn==1.5.2 cma==4.5.0 emcee==3.1.6 h5py==3.14.0 && \
+    python -c 'import numpy as np, pinocchio, simple, meshcat, matplotlib, tap, mujoco, skopt, cma, emcee, h5py; from pinocchio.visualize import MeshcatVisualizer; assert np.__version__ == "2.2.6", np.__version__; print("Visualization imports passed")' && \
     python -m pip freeze > /opt/simple-build/python-packages.txt
 
 # Miniforge's interactive bash startup activates base; select SIMPLE afterward.

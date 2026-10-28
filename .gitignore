@@ -21,3 +21,6 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Archived experiment data and retired outputs
+SysID/archive/

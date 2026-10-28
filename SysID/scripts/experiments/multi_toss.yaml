@@ -1,0 +1,11 @@
+# Run inside Docker: python -u experiments/multi_toss.py
+parent_run: results/toss_0.5
+methods: [cem, bo]               # use stage 1's tuned settings, unchanged
+observation_seeds: [10, 11, 12]   # reuse stage 2 observations
+optimizer_seeds: [0, 1, 2]
+max_evaluations: 100             # candidate budget; each candidate simulates every toss
+max_minutes: 60                  # cap per invocation, not a target runtime
+job_timeout_minutes: 8
+groups:
+  two_flips: [fast_flip, slow_flip]
+  all_tosses: [fast_flip, slow_flip, sliding_toss, tilted_3d]

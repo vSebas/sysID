@@ -1,6 +1,7 @@
 import importlib
 import json
 import time
+from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -22,8 +23,8 @@ def load_data(path):
             "simulator": str(data[label].item()) if label in data.files else "simple",
         }
 
-def generate(config, simulate, version):
-    output = dataset_output_path(config)
+def generate(config, simulate, version, output=None):
+    output = dataset_output_path(config) if output is None else Path(output)
     output.mkdir(parents=True, exist_ok=True)
     observations = config["observations"]
     rng = np.random.default_rng(observations["seed"])
@@ -100,8 +101,8 @@ def residual(parameters, train, cache, simulate):
         orientation_error(prediction[:, 3:], train["orientations"]) / train["sigma_orientation"],
     )).ravel()
 
-def fit(config, simulate, version):
-    output = dataset_output_path(config)
+def fit(config, simulate, version, dataset=None, plots=True, result_output=None):
+    output = dataset_output_path(config) if dataset is None else Path(dataset)
     dataset_path = output / "dataset.json"
     metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
     # The saved manifest determines which trials belong to this dataset.
@@ -155,7 +156,7 @@ def fit(config, simulate, version):
         predict(estimated, train, cache, simulate)
         for train, cache in zip(trains, caches)
     ]
-    best_trajectories = [simulate(train["trial"], estimated, record_forces=True) for train in trains]
+    best_trajectories = [simulate(train["trial"], estimated, record_forces=True) for train in trains] if plots else []
     fitting_seconds = time.perf_counter() - started
 
     truth = None
@@ -185,7 +186,7 @@ def fit(config, simulate, version):
             ),
         },
         "fitting_seconds": fitting_seconds,
-        "actual_training_rollouts": sum(len(cache) for cache in caches) + len(trains),
+        "actual_training_rollouts": sum(len(cache) for cache in caches) + len(best_trajectories),
         "residual_requests": requests,
     }
 
@@ -206,14 +207,15 @@ def fit(config, simulate, version):
             f"{name}_contact_forces_world": trajectory["contact_forces_world"],
         })
 
-    fit_output = fit_output_path(config)
+    fit_output = fit_output_path(config) if result_output is None else Path(result_output)
     fit_output.mkdir(parents=True, exist_ok=True)
     save_config(fit_output / "fit_config.yaml", config)
     (fit_output / "summary.json").write_text(json.dumps(summary, indent=2))
     np.savez(fit_output / "fit_predictions.npz", **predictions)
     for name, train, trajectory in zip(names, trains, best_trajectories):
         plot_results(fit_output, train, predictions, truth, trajectory, estimated, name)
-    plot_friction(fit_output, result, active, truth)
+    if plots:
+        plot_friction(fit_output, result, active, truth)
     if fit_mass:
         print(f"Estimated: mass={estimated[0]:.4f} kg, friction={estimated[1]:.4f}")
     else:

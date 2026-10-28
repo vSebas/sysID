@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.optimize import OptimizeResult, least_squares, differential_evolution
+from scipy.optimize import OptimizeResult, least_squares
 from cma import CMAEvolutionStrategy
 from skopt import gp_minimize
 
@@ -8,22 +8,21 @@ class _EvaluationLimit(Exception):
 
 def optimize(residual, initial, bounds, options):
     """Bounds are per-parameter (lower, upper) limits on the search.
-
-    Choose physically valid ranges (mass > 0, friction >= 0); finite cutoffs
-    such as friction <= 1 are experimental assumptions, not physical laws.
     """
     method = options.get("optimizer", "least_squares")
     budget = options.get("max_evaluations", 100)
     initial = np.asarray(initial, dtype=float)
     lower, upper = np.asarray(bounds, dtype=float)
     evaluated = {}
+    settings = options.get(method, {})
+    result = None
 
     def evaluate(values):
         # computes the residuals for a given parameter vector, caching results to avoid repeated evaluations
         values = np.asarray(values, dtype=float)
         key = tuple(values) # convert the array to a tuple to use as a dictionary key
         if key not in evaluated:
-            if method in ("differential_evolution", "cma_es") and len(evaluated) >= budget:
+            if (options.get("strict_budget", False) or method == "cma_es") and len(evaluated) >= budget:
                 raise _EvaluationLimit
             errors = np.asarray(residual(values), dtype=float).ravel()
             if errors.size == 0 or not np.isfinite(errors).all():
@@ -33,7 +32,7 @@ def optimize(residual, initial, bounds, options):
 
     def cost(values):
         errors = evaluate(values)
-        return float(errors @ errors) # compute the sum of squares of the residuals
+        return 0.5 * float(errors @ errors)
 
     evaluate(initial)
     success = False
@@ -44,12 +43,18 @@ def optimize(residual, initial, bounds, options):
         start = np.where(initial == lower, lower + 1e-4 * (upper - lower), initial)
         start = np.where(initial == upper, upper - 1e-4 * (upper - lower), start)
         # central difference, trf algorithm defaults
-        result = least_squares( evaluate, start, bounds=(lower, upper), jac="3-point",max_nfev=budget )
+        try:
+            result = least_squares(evaluate, start, bounds=(lower, upper), jac="3-point",
+                                   diff_step=settings.get("diff_step"), max_nfev=budget)
+        except _EvaluationLimit:
+            pass  # Return the best evaluated point, including Jacobian probes.
 
     elif method == "cem":
-        cem = {}
-        population_size = 64
-        elite_count = cem.get("elite_count", 16)
+        population_size = settings.get("population_size", 64)
+        elite_fraction = settings.get("elite_fraction", .25)
+        if population_size < 4 or not 0 < elite_fraction <= .5:
+            raise ValueError("CEM needs population_size >= 4 and 0 < elite_fraction <= 0.5.")
+        elite_count = max(2, int(np.ceil(population_size * elite_fraction)))
 
         rng = np.random.default_rng(options.get("seed", 0))
         width = upper - lower   # to normalize the search space to [0, 1]
@@ -85,8 +90,8 @@ def optimize(residual, initial, bounds, options):
             gp_minimize(
                 cost, list(zip(lower, upper)),
                 x0=[initial.tolist()], y0=[cost(initial)],
-                n_calls=budget - 1, n_initial_points=min(10, budget - 1),
-                acq_func="EI",
+                n_calls=budget - 1, n_initial_points=min(settings.get("n_initial_points", 10), budget - 1),
+                acq_func=settings.get("acq_func", "EI"),
                   noise=1e-10,
                 random_state=options.get("seed", 0),
             )
@@ -98,10 +103,12 @@ def optimize(residual, initial, bounds, options):
             "bounds": [0., 1.], "verbose": -9,
             "seed": np.nan, "randn": lambda *shape: rng.standard_normal(shape),
         }
+        if "population_size" in settings:
+            cma_options["popsize"] = settings["population_size"]
         if initial.size == 1:
             # Avoid pycma's 1D bounded std-limit initialization bug; bounds still apply.
             cma_options["maxstd"] = np.inf
-        search = CMAEvolutionStrategy((initial - lower) / width, 0.3, cma_options)
+        search = CMAEvolutionStrategy((initial - lower) / width, settings.get("sigma0", .3), cma_options)
         try:
             while not search.stop():
                 candidates = search.ask()
@@ -112,28 +119,18 @@ def optimize(residual, initial, bounds, options):
         except _EvaluationLimit:
             pass
 
-    # elif method == "differential_evolution":
-    #     try:
-    #         search = differential_evolution(
-    #             cost, list(zip(lower, upper)), x0=initial,
-    #             popsize=8, maxiter=budget, rng=options.get("seed", 0),
-    #             polish=False,  # keep this comparator entirely derivative-free
-    #         )
-    #         success, message = bool(search.success), str(search.message)
-    #     except _EvaluationLimit:
-    #         pass
     else:
-        raise ValueError("Choose least_squares, cem, differential_evolution, bo or cma_es.")
+        raise ValueError("Choose least_squares, cem, bo or cma_es.")
 
-    if method != "least_squares":
+    if method != "least_squares" or result is None:
         best = min(evaluated, key=cost)
         result = OptimizeResult(
-            x=np.array(best), fun=evaluated[best], cost=0.5 * cost(best),
+            x=np.array(best), fun=evaluated[best], cost=cost(best),
             success=success, message=message,
         )
 
     result.method = method
     result.nfev = len(evaluated)  # includes finite-difference probes
     result.history_x = np.array(list(evaluated))
-    result.history_cost = np.array([0.5 * cost(values) for values in evaluated])
+    result.history_cost = np.array([cost(values) for values in evaluated])
     return result

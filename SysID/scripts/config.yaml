@@ -46,3 +46,9 @@ output:
   demo: results/mujoco_demo/trajectory.npz
   simple: results/cube
   mujoco: results/cube_mujoco
+
+bayesian:
+  walkers: 8      # walkers in one emcee ensemble
+  steps: 2000    # steps per walker, including burn-in
+  burn_in: 500   # discard these initial steps per walker
+  seed: 0
