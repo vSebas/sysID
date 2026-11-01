@@ -233,6 +233,12 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
 
 def main():
     config = load_config()
+    trials_from_config(config)  # Validate named tosses before generating or loading files.
+    tosses = config["trials"].get("tosses")
+    if config["trials"].get("motion") == "toss" and tosses:
+        # Keep each single/joint toss selection in its own dataset folder.
+        simulator = config["simulator"]
+        config["output"][simulator] = str(Path(config["output"][simulator]) / "+".join(tosses))
     module = importlib.import_module(f"models.cube_{config['simulator']}")
 
     def simulate(trial, parameters=None, record_forces=False):

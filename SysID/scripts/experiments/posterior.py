@@ -8,7 +8,6 @@ sys.path.insert(0, str(SCRIPTS))
 
 import copy
 import json
-import shutil
 from importlib.metadata import version
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
@@ -52,14 +51,7 @@ def main():
     if marker.exists():
         if json.loads(marker.read_text()) != manifest:
             raise ValueError("Posterior code/environment changed; use a separate experiment folder.")
-        for name, fingerprint in manifest["source_sha256"].items():
-            if digest(stage / "source" / name) != fingerprint:
-                raise ValueError(f"Posterior source snapshot changed: {name}")
     else:
-        for path in files:
-            target = stage / "source" / path.relative_to(SCRIPTS)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
         save_json(marker, manifest)
     save_config(stage / "config.yaml", settings)
     records = []

@@ -1,4 +1,4 @@
-simulator: simple  # simple/mujoco
+simulator: mujoco  # simple/mujoco
 action: run        # generate, fit, run
 
 object:
@@ -13,6 +13,9 @@ simulation:
 
 trials:
   motion: toss  # toss or push
+  tosses: [slow_flip]  # fast_flip, slow_flip, sliding_toss, tilted_3d
+  # Use several for a joint fit, e.g. [fast_flip, tilted_3d].
+  # Remove tosses to use the Trial constructor defaults or custom initial_states.
   start: 0.30   # force starts at this time, seconds
   end: 1.3     # force stops at this time, seconds
 

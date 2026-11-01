@@ -20,7 +20,7 @@ class Trial:
     # Positions: m; orientations: extrinsic xyz degrees.
     # Linear/angular velocities: world-frame m/s and rad/s.
 
-    # toss
+    # toss - fast flip
     initial_position: tuple = (0.0, 0.0, 0.35)
     initial_orientation_deg: tuple = (0.0, 0.0, 0.0)
     initial_linear_velocity: tuple = (1.0, 0.0, 1.0)
@@ -83,9 +83,27 @@ class Trial:
     def to_dict(self):
         return asdict(self)
 
+# Position [m], xyz orientation [deg], world linear [m/s] and angular [rad/s] velocity.
+TOSS_STATES = {
+    "fast_flip": ((0, 0, .35), (0, 0, 0), (1, 0, 1), (0, 50, 0)),
+    "slow_flip": ((0, 0, .35), (0, 0, 0), (1, 0, 1), (0, 15, 0)),
+    "sliding_toss": ((0, 0, .15), (0, 0, 0), (1.5, 0, 0), (0, 0, 0)),
+    "tilted_3d": ((0, 0, .25), (25, 30, 15), (.9, .3, .5), (12, 18, 8)),
+}
+
 def trials_from_config(config):
     values = dict(config["trials"])
+    tosses = values.pop("tosses", None)
     states = values.pop("initial_states", [{}])
+    if values.get("motion") == "toss" and tosses is not None:
+        if (not isinstance(tosses, list) or not tosses
+                or any(not isinstance(name, str) or name not in TOSS_STATES for name in tosses)):
+            raise ValueError(f"trials.tosses must be a nonempty list chosen from {list(TOSS_STATES)}.")
+        if "initial_states" in config["trials"]:
+            raise ValueError("Choose trials.tosses or custom initial_states, not both.")
+        fields = ("initial_position", "initial_orientation_deg",
+                  "initial_linear_velocity", "initial_angular_velocity")
+        states = [dict(zip(fields, TOSS_STATES[name])) for name in tosses]
     if not isinstance(states, list) or not states:
         raise ValueError("trials.initial_states must be a nonempty list.")
     allowed = {

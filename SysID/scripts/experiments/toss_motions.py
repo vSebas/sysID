@@ -1,4 +1,3 @@
-"""Tune four optimizers, then compare toss motions; settings in toss_motions.yaml."""
 import os
 for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[variable] = "1"
@@ -29,12 +28,10 @@ import matplotlib.pyplot as plt
 TUNING = "1 - HYPERPARAM TUNING"
 COMPARISON = "2 - MOTION COMPARISON"
 
-
 def save_json(path, value):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False))
     temporary.replace(path)
-
 
 def write_csv(path, records):
     if records:
@@ -43,10 +40,8 @@ def write_csv(path, records):
             writer.writeheader()
             writer.writerows(records)
 
-
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
 
 def prepare_case(root, reference, motion, seed, base, checksums):
     """Reuse saved observations, or add fresh noise without rerunning physics."""
@@ -85,11 +80,9 @@ def prepare_case(root, reference, motion, seed, base, checksums):
             raise ValueError(f"Saved observation setting differs: {key}")
     return target
 
-
 def freeze(root, suite, base):
-    """Keep resumable runs tied to one implementation and configuration."""
+    """Record and validate implementation hashes without copying source files."""
     manifest = root / "manifest.json"
-    source = root / "source"
     paths = list(SCRIPTS.glob("*.py")) + list((SCRIPTS / "models").glob("*.py"))
     paths += [SCRIPTS / "config.yaml", Path(__file__).resolve(),
               Path(__file__).with_suffix(".yaml"), Path(__file__).with_name("view_toss_motions.py")]
@@ -103,24 +96,11 @@ def freeze(root, suite, base):
         expected = layout["source_sha256"] if layout else saved["source_sha256"]
         if saved["suite"] != suite or expected != current:
             raise ValueError("Settings/code changed. Use a new output folder, or restore the saved settings to resume.")
-        for name, fingerprint in saved["source_sha256"].items():
-            if digest(source / name) != fingerprint:
-                raise ValueError(f"Frozen source changed: {name}")
-        snapshot = root / "source_layout" if layout else source
-        for name, fingerprint in current.items():
-            if digest(snapshot / name) != fingerprint:
-                raise ValueError(f"Source snapshot changed: {name}")
     else:
-        source.mkdir(exist_ok=True)
-        for path in paths:
-            target = source / path.relative_to(SCRIPTS)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
         save_json(manifest, {"suite": suite, "base": base, "source_sha256": current,
                             "versions": {name: version(name) for name in
                                          ("numpy", "scipy", "cma", "scikit-optimize")}})
-    return source
-
+    return SCRIPTS
 
 def jobs(root, reference, suite, base, phase, settings, checksums):
     stage = suite[phase]
@@ -151,7 +131,6 @@ def jobs(root, reference, suite, base, phase, settings, checksums):
     save_json(root / "DATASETS/checksums.json", checksums)
     return result
 
-
 def worker(job):
     config, output = job["config"], Path(job["output"])
     module = importlib.import_module("models.cube_simple")
@@ -180,7 +159,6 @@ def worker(job):
                    wall_seconds=time.perf_counter() - started)
     save_json(output / "metrics.json", metrics)
 
-
 def run_jobs(job_list, stage, source, minutes, timeout_minutes):
     deadline = time.monotonic() + minutes * 60
     records = []
@@ -201,8 +179,6 @@ def run_jobs(job_list, stage, source, minutes, timeout_minutes):
             try:
                 with (output / "run.log").open("w") as log:
                     runner = source / "experiments/toss_motions.py"
-                    if not runner.exists():  # Existing runs retain their original frozen layout.
-                        runner = source / "toss_motions.py"
                     run = subprocess.run([sys.executable, "-u", str(runner)],
                                          cwd=source, env=environment, stdout=log, stderr=subprocess.STDOUT,
                                          timeout=min(remaining, timeout_minutes * 60))
@@ -215,7 +191,6 @@ def run_jobs(job_list, stage, source, minutes, timeout_minutes):
         records.append(existing)
         write_csv(stage / "results.csv", records)
     return True, records
-
 
 def rank(records, fields):
     """Average per-dataset seed medians; failures rank before error and time."""
@@ -239,7 +214,6 @@ def rank(records, fields):
     return sorted(summary, key=lambda r: (r["failed"], r["mean_friction_error"] if r["mean_friction_error"] is not None else float("inf"),
                                          r["mean_seconds"] if r["mean_seconds"] is not None else float("inf")))
 
-
 def plot_comparison(stage, records, motions):
     good = [r for r in records if r["status"] == "completed"]
     fig, axes = plt.subplots(1, 3, figsize=(13, 4), constrained_layout=True)
@@ -255,7 +229,6 @@ def plot_comparison(stage, records, motions):
     axes[0].legend(fontsize=8)
     fig.savefig(stage / "summary.png", dpi=180)
     plt.close(fig)
-
 
 def main():
     os.chdir(SCRIPTS)

@@ -1,4 +1,3 @@
-"""Fit one shared friction from saved tosses; run from inside Docker."""
 import os
 from pathlib import Path
 import sys
@@ -9,7 +8,6 @@ sys.path.insert(0, str(SCRIPTS))
 import copy
 import csv
 import json
-import shutil
 import statistics
 
 from experiments.toss_motions import (run_jobs, rank, plot_comparison, save_json, digest, freeze,
@@ -17,7 +15,6 @@ from experiments.toss_motions import (run_jobs, rank, plot_comparison, save_json
 from utils import load_config, save_config
 
 STAGE = "3 - MULTI-TOSS ESTIMATION"
-
 
 def combine(dataset_root, parent, group, motions, noise):
     """Link observations; fit() reads each toss's own saved release state."""
@@ -58,7 +55,7 @@ def main():
     stage = parent / STAGE
     selected = load_config(parent / TUNING / "selected.yaml")
     parent_manifest = json.loads((parent / "manifest.json").read_text())
-    # Workers use the exact implementation that produced stages 1 and 2.
+    # Validate implementation hashes, then use project code directly.
     source = freeze(parent, parent_manifest["suite"], parent_manifest["base"])
     if parent_manifest["base"]["object"]["friction"] != .5:
         raise ValueError("This experiment uses the completed friction-0.5 comparison.")
@@ -111,18 +108,7 @@ def main():
                 or dict(saved, source_sha256=manifest["source_sha256"]) != manifest
                 or expected != manifest["source_sha256"]):
             raise ValueError("Multi-toss settings, source or inputs changed; use a new parent run.")
-        for name, fingerprint in saved["source_sha256"].items():
-            if digest(stage / "source" / name) != fingerprint:
-                raise ValueError(f"Multi-toss snapshot changed: {name}")
-        snapshot = stage / "source_layout" if layout else stage / "source"
-        for name, fingerprint in expected.items():
-            if digest(snapshot / name) != fingerprint:
-                raise ValueError(f"Multi-toss layout snapshot changed: {name}")
     else:
-        for path in files:
-            target = stage / "source" / path.relative_to(SCRIPTS)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
         save_json(marker, manifest)
 
     jobs = []
