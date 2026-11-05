@@ -1,0 +1,5 @@
+source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+output: results/toss_0.5_rk4/18 - OBSERVED RELEASE INITIALIZATION
+cases: [slow_flip, tilted_3d, low_glide]
+observation_seeds: [10, 11]
+candidate_workers: 4

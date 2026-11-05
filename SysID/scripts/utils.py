@@ -1,4 +1,5 @@
 import importlib
+from dataclasses import replace
 import json
 import time
 import yaml
@@ -20,6 +21,15 @@ def load_config(path=DEFAULT_CONFIG):
         config = yaml.safe_load(stream)
     return config
 
+def integration_method(config):
+    # Missing setting preserves native dynamics for saved historical configs.
+    return config.get("simple_integration", "native") if config["simulator"] == "simple" else "implicitfast"
+
+def check_integration(config, metadata):
+    legacy = "native" if config["simulator"] == "simple" else "implicitfast"
+    if metadata.get("integration", legacy) != integration_method(config):
+        raise ValueError("Saved data uses different integration. Generate a new dataset or use its original configuration.")
+
 def output_path(value):
     return Path(value)
 
@@ -30,7 +40,8 @@ def dataset_output_path(config):
 
 def fit_output_path(config):
     optimizer = config["estimation"].get("optimizer", "least_squares")
-    return dataset_output_path(config) / optimizer
+    output = dataset_output_path(config) / optimizer
+    return output / "joint_state" if config["estimation"].get("fit_initial_state", False) else output
 
 def save_config(path, values):
     Path(path).write_text(yaml.safe_dump(values, sort_keys=False))
@@ -99,6 +110,8 @@ def view(config=None):
     output = dataset_output_path(config)
     dataset_path = output / "dataset.json"
     metadata = json.loads(dataset_path.read_text()) if dataset_path.exists() else {}
+    if metadata:
+        check_integration(config, metadata)
     names = metadata.get("trials", ["train"])
     index = visual.get("trial", 1)
     if not isinstance(index, int) or not 1 <= index <= len(names):
@@ -120,6 +133,11 @@ def view(config=None):
     else:
         parameters = None
         if mode == "initial":
+            if config["estimation"].get("fit_initial_state", False):
+                from cube_sysid import load_data
+                from release_state import direct_release_model
+                model = direct_release_model(load_data(observation_path), config["estimation"].get("release_state_frames", 3))
+                trial = replace(trial, **model["state"])
             parameters = [
                 config["object"]["mass"] if trial.motion == "toss"
                 else config["estimation"]["initial_mass"],
@@ -129,7 +147,10 @@ def view(config=None):
             summary_path = fit_output_path(config) / "summary.json"
             if not summary_path.exists():
                 raise FileNotFoundError(f"Fit the selected optimizer first: {summary_path}")
-            estimated = json.loads(summary_path.read_text())["estimated"]
+            summary = json.loads(summary_path.read_text())
+            estimated = summary["estimated"]
+            if name in summary.get("release_states", {}):
+                trial = replace(trial, **summary["release_states"][name]["state"])
             parameters = [estimated["mass_kg"], estimated["friction"]]
         elif (output / "truth.npz").exists():
             with np.load(output / "truth.npz", allow_pickle=False) as data:

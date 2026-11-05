@@ -1,0 +1,12 @@
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+release_comparison: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION
+output: results/toss_0.5_rk4/4 - JOINT RELEASE AND FRICTION
+motions: [slow_flip, fast_flip]
+observation_seeds: [10, 11, 12]
+release_state_frames: 8
+joint:
+  evaluations_per_start: 300  # includes every finite-difference rollout
+  state_radius_sigma: 4.0    # local box in covariance-scaled release coordinates
+  friction_fd_step: 0.001    # absolute coefficient perturbation
+  state_fd_step_sigma: 0.05  # absolute perturbation in scaled state coordinates
+# Two starts: previous CEM friction and the midpoint of its bounds; no true values.

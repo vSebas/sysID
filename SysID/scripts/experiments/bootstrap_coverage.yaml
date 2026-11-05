@@ -1,0 +1,10 @@
+# Validate the reported RK4-source intervals, independently of the main native default.
+output: results/toss_0.5_rk4/17 - BOOTSTRAP COVERAGE
+outer_datasets: 8  # deadline-limited coverage pilot; increase later to 100 for a larger study
+bootstrap_replicates: 30
+confidence_level: 0.95
+seed: 20261103
+workers: 12  # independent datasets; no nested process pools
+protocols:
+  one_toss: results/toss_0.5_rk4/13 - CEM BOOTSTRAP UNCERTAINTY
+  three_tosses: results/toss_0.5_rk4/14 - MULTI-TOSS CEM UNCERTAINTY

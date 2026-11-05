@@ -6,9 +6,8 @@ from skopt import gp_minimize
 class _EvaluationLimit(Exception):
     pass
 
-def optimize(residual, initial, bounds, options):
-    """Bounds are per-parameter (lower, upper) limits on the search.
-    """
+def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
+    """Bounds limit each parameter. Optional CEM evaluate_batch preserves candidate order."""
     method = options.get("optimizer", "least_squares")
     budget = options.get("max_evaluations", 100)
     initial = np.asarray(initial, dtype=float)
@@ -16,18 +15,23 @@ def optimize(residual, initial, bounds, options):
     evaluated = {}
     settings = options.get(method, {})
     result = None
+    if evaluate_batch is not None and method != "cem":
+        raise ValueError("Batch evaluation currently supports CEM only.")
+
+    def remember(key, errors):
+        errors = np.asarray(errors, dtype=float).ravel()
+        if errors.size == 0 or not np.isfinite(errors).all():
+            raise ValueError("The objective must return finite, nonempty residuals.")
+        evaluated[key] = errors.copy()
 
     def evaluate(values):
-        # computes the residuals for a given parameter vector, caching results to avoid repeated evaluations
         values = np.asarray(values, dtype=float)
-        key = tuple(values) # convert the array to a tuple to use as a dictionary key
+        key = tuple(values)
         if key not in evaluated:
             if (options.get("strict_budget", False) or method == "cma_es") and len(evaluated) >= budget:
                 raise _EvaluationLimit
-            errors = np.asarray(residual(values), dtype=float).ravel()
-            if errors.size == 0 or not np.isfinite(errors).all():
-                raise ValueError("The objective must return finite, nonempty residuals.")
-            evaluated[key] = errors.copy()
+            errors = residual(values) if evaluate_batch is None else list(evaluate_batch([values]))[0]
+            remember(key, errors)
         return evaluated[key]
 
     def cost(values):
@@ -59,8 +63,21 @@ def optimize(residual, initial, bounds, options):
         rng = np.random.default_rng(options.get("seed", 0))
         width = upper - lower   # to normalize the search space to [0, 1]
         # A 1D covariance is [[variance]]; multiple parameters also learn correlations.
-        mean = np.full(initial.size, 0.5)
-        covariance = 0.25 * np.eye(initial.size)
+        if "initial_std" in settings:
+            # Optional warm start: std is a fraction of each parameter's bounds width.
+            std = float(settings["initial_std"])
+            if not np.isfinite(std) or std <= 0:
+                raise ValueError("CEM initial_std must be positive and finite.")
+            mean = np.clip((initial - lower) / width, 0, 1)
+            covariance = std ** 2 * np.eye(initial.size)
+            # Some parameters (e.g. friction) have only bounds, while state
+            # corrections have an observation-derived local starting point.
+            for index in settings.get("global_indices", []):
+                mean[index] = .5
+                covariance[index, index] = .25
+        else:
+            mean = np.full(initial.size, 0.5)
+            covariance = 0.25 * np.eye(initial.size)
         # Keep variance positive even when elites coincide or are collinear.
         regularization = 1e-12 * np.eye(initial.size)
 
@@ -73,6 +90,17 @@ def optimize(residual, initial, bounds, options):
 
             # combine the best evaluated parameter vector with the new samples to form the candidate set, and clip them to the bounds
             candidates = np.clip(np.vstack((best, lower + samples * width)), lower, upper)
+            if evaluate_batch is not None:
+                # Deduplicate before dispatch; insert results in serial candidate order.
+                missing = list(dict.fromkeys(tuple(candidate) for candidate in candidates if tuple(candidate) not in evaluated))
+                if missing:
+                    if len(evaluated) + len(missing) > budget:
+                        raise _EvaluationLimit
+                    errors = list(evaluate_batch([np.array(key) for key in missing]))
+                    if len(errors) != len(missing):
+                        raise ValueError("Batch evaluator returned the wrong number of residuals.")
+                    for key, error in zip(missing, errors):
+                        remember(key, error)
             costs = [cost(candidate) for candidate in candidates]
             elite = candidates[np.argsort(costs, kind="stable")[:elite_count]] # select the top "elite_count" candidates based on their costs
             elite = (elite - lower) / width # normalize

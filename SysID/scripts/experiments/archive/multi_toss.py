@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 import sys
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 import copy
@@ -10,7 +10,7 @@ import csv
 import json
 import statistics
 
-from experiments.toss_motions import (run_jobs, rank, plot_comparison, save_json, digest, freeze,
+from experiments.archive.toss_motions import (run_jobs, rank, plot_comparison, save_json, digest, freeze,
                           write_csv, TUNING, COMPARISON)
 from utils import load_config, save_config
 

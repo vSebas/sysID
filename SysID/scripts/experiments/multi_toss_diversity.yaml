@@ -1,0 +1,18 @@
+# Reuse stage 9 observations; no new data generation or optimizer tuning.
+source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+output: results/toss_0.5_rk4/10 - DIVERSE MULTI-TOSS VALIDATION
+observation_seeds: [10, 11]
+workers: 2
+max_evaluations: 300
+optimizer_seed: 0
+groups:
+  one_toss: [slow_flip]
+  two_tosses: [slow_flip, tilted_3d]
+  three_tosses: [slow_flip, tilted_3d, low_glide]
+# Same withheld motions for every group; never used by the optimizer.
+validation:
+  diagonal_spin: representative
+  side_release: representative
+  oblique_drop: low_motion
+  fast_flip: stress
+  tilted_high_spin: stress

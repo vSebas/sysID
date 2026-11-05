@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 import copy
@@ -13,8 +13,8 @@ import numpy as np
 from scipy.integrate import cumulative_trapezoid
 import matplotlib.pyplot as plt
 
-from bayesian import infer
-from experiments.toss_motions import freeze, digest, save_json, write_csv
+from experiments.archive.bayesian import infer
+from experiments.archive.toss_motions import freeze, digest, save_json, write_csv
 from utils import load_config, save_config
 
 STAGE = "4 - POSTERIOR ANALYSIS"
@@ -39,8 +39,8 @@ def main():
         raise ValueError(f"Choose distinct posterior cases from {allowed}.")
     from models import cube_simple
     files = [SCRIPTS / name for name in
-             ("bayesian.py", "cube_sysid.py", "task.py", "utils.py", "optimizers.py",
-              "models/cube_simple.py", "experiments/posterior.py", "experiments/toss_motions.py")]
+             ("experiments/archive/bayesian.py", "cube_sysid.py", "task.py", "utils.py", "optimizers.py",
+              "models/cube_simple.py", "experiments/archive/posterior.py", "experiments/archive/toss_motions.py")]
     manifest = {
         "parent_manifest_sha256": digest(parent / "manifest.json"),
         "source_sha256": {str(p.relative_to(SCRIPTS)): digest(p) for p in files},

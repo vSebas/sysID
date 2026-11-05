@@ -1,0 +1,7 @@
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+output: results/toss_0.5_rk4/2 - CEM REFINEMENT
+budgets: [100, 300]
+optimizer_seeds: [0, 1, 2]
+comparison_noise: 10
+validation_noise: [11, 12]
+# Validation always uses optimizer seed 0; do not select a lucky search seed.

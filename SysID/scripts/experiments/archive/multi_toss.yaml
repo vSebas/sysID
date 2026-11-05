@@ -1,4 +1,4 @@
-# Run inside Docker: python -u experiments/multi_toss.py
+# Run inside Docker: python -u experiments/archive/multi_toss.py
 parent_run: results/toss_0.5
 methods: [cem, bo]               # use stage 1's tuned settings, unchanged
 observation_seeds: [10, 11, 12]   # reuse stage 2 observations

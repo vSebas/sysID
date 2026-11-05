@@ -1,0 +1,8 @@
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+refinement: results/toss_0.5_rk4/2 - CEM REFINEMENT
+output: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION
+motions: [slow_flip, fast_flip]
+observation_seeds: [10, 11, 12]
+release_state_frames: 8
+optimizer_seed: 0
+# Uses the budget selected in stage 2 (300), for both initialization conditions.

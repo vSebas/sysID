@@ -1,0 +1,6 @@
+output: results/toss_0.5_rk4/1 - CEM BASELINE
+selected_settings: results/toss_0.5/1 - HYPERPARAM TUNING/selected.yaml
+motions: [slow_flip, fast_flip]
+observation_seeds: [10, 11, 12]
+optimizer_seed: 0
+max_evaluations: 100

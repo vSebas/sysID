@@ -1,0 +1,15 @@
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+release_comparison: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION
+joint_reference: results/toss_0.5_rk4/4 - JOINT RELEASE AND FRICTION
+output: results/toss_0.5_rk4/5 - JOINT CMA-ES
+motions: [fast_flip]
+observation_seeds: [10, 11]
+release_state_frames: 8
+friction_start: midpoint
+joint:
+  optimizer: cma_es
+  evaluations_per_start: 1000
+  state_radius_sigma: 4.0
+  seed: 0
+  cma_es:
+    sigma0: 0.15  # normalized bounds: initially ~1.2 units in state covariance coordinates

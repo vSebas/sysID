@@ -1,0 +1,9 @@
+source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+sequential_reference: results/toss_0.5_rk4/11 - SEQUENTIAL FRICTION
+output: results/toss_0.5_rk4/15 - PARALLEL CEM
+noise_seed: 10
+workers: [1, 2, 4]
+repetitions: 2
+groups:
+  two_tosses: [slow_flip, tilted_3d]
+  three_tosses: [slow_flip, tilted_3d, low_glide]

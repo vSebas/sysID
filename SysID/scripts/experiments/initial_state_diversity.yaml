@@ -1,0 +1,58 @@
+output: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+cem_settings: results/toss_0.5/1 - HYPERPARAM TUNING/selected.yaml
+observation_seeds: [10, 11]
+optimizer_seed: 0
+max_evaluations: 300
+workers: 2  # independent fits; each CEM run and rollout remains serial
+cases:
+  slow_flip:
+    role: representative
+    preset: slow_flip
+    reuse:
+      10: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION/slow_flip/noise_10/known_release/cem
+      11: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION/slow_flip/noise_11/known_release/cem
+  tilted_3d:
+    role: representative
+    preset: tilted_3d
+  diagonal_spin:
+    role: representative
+    state:
+      initial_position: [-0.12, 0.08, 0.45]
+      initial_orientation_deg: [-20, 35, -15]
+      initial_linear_velocity: [0.6, -0.5, 1.2]
+      initial_angular_velocity: [6, -12, 10]
+  side_release:
+    role: representative
+    state:
+      initial_position: [0.15, -0.10, 0.30]
+      initial_orientation_deg: [15, -25, 40]
+      initial_linear_velocity: [-0.8, 0.6, 0.7]
+      initial_angular_velocity: [-9, 7, 4]
+  low_glide:
+    role: representative
+    state:
+      initial_position: [0.05, 0.10, 0.16]
+      initial_orientation_deg: [10, -15, 25]
+      initial_linear_velocity: [1.6, 0.4, 0.25]
+      initial_angular_velocity: [3, 4, -2]
+  oblique_drop:
+    role: low_motion
+    state:
+      initial_position: [-0.10, -0.12, 0.30]
+      initial_orientation_deg: [35, 20, -30]
+      initial_linear_velocity: [0.2, -0.15, 0.1]
+      initial_angular_velocity: [2, -3, 1]
+  fast_flip:
+    role: stress
+    preset: fast_flip
+    reuse:
+      10: results/toss_0.5_rk4/2 - CEM REFINEMENT/comparison/noise_10/evaluations_300/seed_0/cem
+      11: results/toss_0.5_rk4/2 - CEM REFINEMENT/validation/noise_11/evaluations_300/seed_0/cem
+  tilted_high_spin:
+    role: stress
+    state:
+      initial_position: [0.10, 0.0, 0.40]
+      initial_orientation_deg: [25, 30, 15]
+      initial_linear_velocity: [1.1, -0.3, 1.0]
+      initial_angular_velocity: [10, 40, -6]

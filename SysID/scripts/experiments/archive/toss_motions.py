@@ -16,13 +16,14 @@ import subprocess
 import sys
 import time
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 import numpy as np
 from cube_sysid import generate, fit, load_data, position_rmse_cm, orientation_rmse_deg
 from task import observe_poses, orientation_error
 from utils import load_config, save_config
+from experiments.common import rank
 import matplotlib.pyplot as plt
 
 TUNING = "1 - HYPERPARAM TUNING"
@@ -85,7 +86,7 @@ def freeze(root, suite, base):
     manifest = root / "manifest.json"
     paths = list(SCRIPTS.glob("*.py")) + list((SCRIPTS / "models").glob("*.py"))
     paths += [SCRIPTS / "config.yaml", Path(__file__).resolve(),
-              Path(__file__).with_suffix(".yaml"), Path(__file__).with_name("view_toss_motions.py")]
+              Path(__file__).with_suffix(".yaml")]
     current = {str(p.relative_to(SCRIPTS)): digest(p) for p in paths}
     if manifest.exists():
         saved = json.loads(manifest.read_text())
@@ -178,7 +179,7 @@ def run_jobs(job_list, stage, source, minutes, timeout_minutes):
             environment = dict(os.environ, SYSID_TOSS_JOB=str(output / "job.json"))
             try:
                 with (output / "run.log").open("w") as log:
-                    runner = source / "experiments/toss_motions.py"
+                    runner = source / "experiments/archive/toss_motions.py"
                     run = subprocess.run([sys.executable, "-u", str(runner)],
                                          cwd=source, env=environment, stdout=log, stderr=subprocess.STDOUT,
                                          timeout=min(remaining, timeout_minutes * 60))
@@ -192,27 +193,6 @@ def run_jobs(job_list, stage, source, minutes, timeout_minutes):
         write_csv(stage / "results.csv", records)
     return True, records
 
-def rank(records, fields):
-    """Average per-dataset seed medians; failures rank before error and time."""
-    groups = {}
-    for row in records:
-        groups.setdefault(tuple(row[field] for field in fields), []).append(row)
-    summary = []
-    for key, rows in groups.items():
-        good = [r for r in rows if r["status"] == "completed"]
-        cases = {}
-        for row in good:
-            cases.setdefault((row["motion"], row["observation_seed"]), []).append(row)
-        item = dict(zip(fields, key), completed=len(good), failed=len(rows)-len(good))
-        for source, target in (("friction_error", "mean_friction_error"),
-                               ("validation_position_cm", "mean_validation_position_cm"),
-                               ("validation_orientation_deg", "mean_validation_orientation_deg"),
-                               ("wall_seconds", "mean_seconds")):
-            item[target] = statistics.mean(statistics.median(r[source] for r in group)
-                                           for group in cases.values()) if cases else None
-        summary.append(item)
-    return sorted(summary, key=lambda r: (r["failed"], r["mean_friction_error"] if r["mean_friction_error"] is not None else float("inf"),
-                                         r["mean_seconds"] if r["mean_seconds"] is not None else float("inf")))
 
 def plot_comparison(stage, records, motions):
     good = [r for r in records if r["status"] == "completed"]

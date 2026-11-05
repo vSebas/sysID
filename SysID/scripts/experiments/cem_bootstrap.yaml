@@ -1,0 +1,11 @@
+# Same estimator/noise model as stage 13; three tosses share one fitted friction.
+reference: results/toss_0.5_rk4/10 - DIVERSE MULTI-TOSS VALIDATION/three_tosses/noise_10/metrics.json
+dataset: results/toss_0.5_rk4/10 - DIVERSE MULTI-TOSS VALIDATION/three_tosses/noise_10/dataset
+output: results/toss_0.5_rk4/14 - MULTI-TOSS CEM UNCERTAINTY
+comparison: results/toss_0.5_rk4/13 - CEM BOOTSTRAP UNCERTAINTY
+replicates: 30
+bootstrap_seed: 20261102
+optimizer_seed: 0
+control_optimizer_seeds: [0, 1, 2]
+paired_replicates: [0, 1, 2]
+workers: 2

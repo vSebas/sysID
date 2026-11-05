@@ -5,6 +5,7 @@ import simple
 
 from task import trial_from_config
 from utils import load_config
+from models.free_motion import FreeMotionIntegrator
 
 SIMULATOR_VERSION = simple.__version__
 
@@ -66,7 +67,14 @@ def make_simulator(parameters=None, trial=None, config=None):
     return model, sim
 
 def rollout(trial, parameters=None, config=None, record_forces=False):
+    config = load_config() if config is None else config
+    method = config.get("simple_integration", "native")
+    if method not in ("native", "rk4"):
+        raise ValueError("simple_integration must be native or rk4.")
     model, sim = make_simulator(parameters, trial, config)
+    if method == "rk4":
+        # RK4 for airborne motion; contact steps keep SIMPLE's native update.
+        sim = FreeMotionIntegrator(model, sim, method)
     q, v_world = trial.initial_state()
     rotation = pin.Quaternion(q[3:7]).toRotationMatrix()
     # Pinocchio free-flyer velocities are expressed in the body frame

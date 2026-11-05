@@ -1,0 +1,8 @@
+reference_source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+rk4_comparison: results/toss_0.5_rk4/12 - CROSS-SIMULATOR SYSID
+native_source: results/toss_0.5_native/1 - MATCHED OBSERVATIONS
+cross_output: results/toss_0.5_native/2 - CROSS-SIMULATOR SYSID
+output: results/toss_0.5_native/3 - NATIVE VS RK4
+cases: [tilted_3d, tilted_high_spin]
+observation_seeds: [10, 11]
+workers: 2

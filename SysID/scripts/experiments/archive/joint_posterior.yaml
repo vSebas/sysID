@@ -1,0 +1,19 @@
+output: results/toss_0.5_rk4/7 - JOINT BAYESIAN PILOT
+noise_seed: 11
+run: local_moves
+initialize_from_samples: results/toss_0.5_rk4/7 - JOINT BAYESIAN PILOT/fast_flip/noise_11/posterior.npz
+prior:
+  position_lower: [-0.5, -0.5, 0.10]  # explicit experimental workspace, meters
+  position_upper: [0.5, 0.5, 0.80]
+  max_linear_speed: 3.0             # uniform velocity ball, m/s
+  max_angular_speed: 90.0           # uniform angular-velocity ball, rad/s
+sampling:
+  walkers: 32
+  steps: 64
+  burn_in: 16
+  workers: 4
+  seed: 0
+  initialization: best
+  local_moves: true
+  warmup_temperatures: [1.0]  # inverse temperatures; initialization only
+  warmup_steps: 4

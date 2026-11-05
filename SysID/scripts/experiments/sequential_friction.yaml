@@ -1,0 +1,23 @@
+# Process completed tosses in order; initial states remain supplied.
+source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+batch_reference: results/toss_0.5_rk4/10 - DIVERSE MULTI-TOSS VALIDATION
+output: results/toss_0.5_rk4/11 - SEQUENTIAL FRICTION
+observation_seeds: [10, 11]
+workers: 2
+optimizer_seed: 0
+# Each update uses ALL tosses received so far, not only the newest toss.
+groups:
+  one_toss: [slow_flip]
+  two_tosses: [slow_flip, tilted_3d]
+  three_tosses: [slow_flip, tilted_3d, low_glide]
+update:
+  max_evaluations: 60
+  population_size: 16
+  elite_fraction: 0.25
+  initial_std: 0.05  # warm-start std as a fraction of the full friction-bounds width
+validation:
+  diagonal_spin: representative
+  side_release: representative
+  oblique_drop: low_motion
+  fast_flip: stress
+  tilted_high_spin: stress

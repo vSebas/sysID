@@ -1,4 +1,4 @@
-# Inside Docker: python -u experiments/posterior.py
+# Inside Docker: python -u experiments/archive/posterior.py
 parent_run: results/toss_0.5
 run: profile_initialized  # preserve the original unmixed chains
 initialization: profile  # starting positions only; prior and likelihood stay unchanged

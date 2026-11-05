@@ -1,0 +1,11 @@
+source: results/toss_0.5_rk4/18 - OBSERVED RELEASE INITIALIZATION
+output: results/toss_0.5_rk4/19 - LIMITED RELEASE REFINEMENT
+candidate_workers: 4
+selected_groups: 2  # selected by observation-based finite-perturbation sensitivity
+state_radius: 3.0  # bounded whitened correction coordinates; not a confidence region
+cem:
+  max_evaluations: 600
+  population_size: 64
+  elite_fraction: 0.25
+  initial_std: 0.1
+  seed: 0

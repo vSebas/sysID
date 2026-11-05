@@ -1,22 +1,35 @@
 """Plot saved fits; replay final parameters for pose/contact plots, without refitting."""
 import csv
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 import numpy as np
 from utils import load_config, plot_friction, plot_results
 from cube_sysid import load_data
+from experiments.common import replay_contacts, force_check
 from task import observe_poses, orientation_error
 from scipy.spatial.transform import Rotation
 import matplotlib.pyplot as plt
 
 ROOT = SCRIPTS / "results/toss_0.5"
 METHODS = ["least_squares", "cem", "cma_es", "bo"]
+
+
+
+def check_replay_model():
+    marker = ROOT / "layout.json"
+    if not marker.exists():
+        marker = ROOT / "manifest.json"
+    expected = json.loads(marker.read_text())["source_sha256"]["models/cube_simple.py"]
+    actual = hashlib.sha256((SCRIPTS / "models/cube_simple.py").read_bytes()).hexdigest()
+    if actual != expected:
+        raise ValueError("SIMPLE cube dynamics changed since these fits. Use the original model checkout to replay historical results.")
 
 
 def read_rows(path):
@@ -65,44 +78,8 @@ def comparison_summary(stage, groups):
 
 
 
-def replay_contacts(trial, parameters, config):
-    """Observe actual contact counts while using the unchanged backend rollout."""
-    from models import cube_simple as backend
-    counts = []
-    factory = backend.make_simulator
-
-    class Recorder:
-        def __init__(self, simulator):
-            self.simulator = simulator
-
-        def __getattr__(self, name):
-            return getattr(self.simulator, name)
-
-        def step(self, *args):
-            self.simulator.step(*args)
-            counts.append(self.simulator.constraints_problem.getNumberOfContacts())
-
-    def recording_factory(*args, **kwargs):
-        model, simulator = factory(*args, **kwargs)
-        return model, Recorder(simulator)
-
-    backend.make_simulator = recording_factory
-    try:
-        trajectory = backend.rollout(trial, parameters, config, record_forces=True)
-    finally:
-        backend.make_simulator = factory
-    trajectory["contact_count"] = np.asarray(counts)
-    return trajectory
 
 
-def force_check(trajectory):
-    flight = trajectory["contact_count"] == 0
-    forces = trajectory["contact_forces_world"]
-    maximum = float(np.max(np.abs(forces[flight]))) if flight.any() else 0.
-    if maximum > 1e-10:
-        raise ValueError(f"Nonzero constraint force without contact: {maximum:g} N")
-    return {"flight_steps": int(flight.sum()), "total_steps": len(flight),
-            "max_abs_flight_force_N": maximum}
 
 
 def contact_plot(output, name, fitted, truth):
@@ -131,6 +108,7 @@ def contact_plot(output, name, fitted, truth):
 
 
 def trajectory_plots(output, cache):
+    check_replay_model()
     job = json.loads((output / "job.json").read_text())
     config = load_config(output / "fit_config.yaml")
     summary = json.loads((output / "summary.json").read_text())
@@ -177,6 +155,7 @@ def trajectory_plots(output, cache):
 
 
 def main():
+    check_replay_model()
     stages = [ROOT / name for name in (
         "1 - HYPERPARAM TUNING", "2 - MOTION COMPARISON", "3 - MULTI-TOSS ESTIMATION")]
     tuning_summary(stages[0])

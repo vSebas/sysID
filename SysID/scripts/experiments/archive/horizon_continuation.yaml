@@ -1,0 +1,17 @@
+baseline: results/toss_0.5_rk4/1 - CEM BASELINE
+release_comparison: results/toss_0.5_rk4/3 - RELEASE STATE ESTIMATION
+joint_reference: results/toss_0.5_rk4/4 - JOINT RELEASE AND FRICTION
+output: results/toss_0.5_rk4/6 - HORIZON CONTINUATION
+motions: [fast_flip, slow_flip]
+observation_seeds: [10, 11, 12]
+release_state_frames: auto
+friction_start: midpoint
+joint:
+  optimizer: continuation
+  state_radius_sigma: 4.0
+  stage_evaluations: 120
+  final_evaluations: 240
+  friction_fd_step: 0.001
+  state_fd_step_sigma: 0.05
+  final_friction_fd_step: 0.0001
+  final_state_fd_step_sigma: 0.005

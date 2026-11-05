@@ -1,0 +1,12 @@
+# SIMPLE supplies the observations for every predictor.
+source: results/toss_0.5_rk4/9 - INITIAL STATE DIVERSITY
+output: results/toss_0.5_rk4/12 - CROSS-SIMULATOR SYSID
+cases: [tilted_3d, tilted_high_spin]
+observation_seeds: [10, 11]
+workers: 2
+max_evaluations: 300
+optimizer_seed: 0
+predictors:
+  simple_rk4: {engine: simple, integrator: rk4}
+  mujoco_implicitfast: {engine: mujoco, integrator: implicitfast}
+  mujoco_rk4: {engine: mujoco, integrator: RK4}

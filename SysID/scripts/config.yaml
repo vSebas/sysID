@@ -1,4 +1,5 @@
-simulator: mujoco  # simple/mujoco
+simulator: simple  # simple/mujoco
+simple_integration: native  # native SIMPLE; rk4 remains available for flight comparisons
 action: run        # generate, fit, run
 
 object:
@@ -13,7 +14,10 @@ simulation:
 
 trials:
   motion: toss  # toss or push
-  tosses: [slow_flip]  # fast_flip, slow_flip, sliding_toss, tilted_3d
+  tosses: [slow_flip]
+  # Other presets: fast_flip, tilted_3d, diagonal_spin, side_release,
+  # low_glide, oblique_drop, tilted_high_spin, sliding_toss.
+  # Eight-condition benchmark: experiments/initial_state_diversity.yaml
   # Use several for a joint fit, e.g. [fast_flip, tilted_3d].
   # Remove tosses to use the Trial constructor defaults or custom initial_states.
   start: 0.30   # force starts at this time, seconds
@@ -24,34 +28,35 @@ trials:
 
 observations:
   hz: 30.0
-  noise_cm: 1.0   # cm; Gaussian standard deviation per position coordinate
-  noise_deg: 1.0  # degrees; standard deviation per rotation-vector component
+  noise_cm: 0.5   # 5 mm per position coordinate; provisional RGB-D noise
+  noise_deg: 3.0  # per local rotation-vector component; provisional RGB-D noise
   seed: 0
 
 estimation:
-  optimizer: bo  # least_squares, cem, differential_evolution, bo or cma_es
-  max_evaluations: 100  # sampling candidates; least squares allows extra Jacobian evaluations
+  optimizer: cem  # least_squares, cem, differential_evolution, bo or cma_es
+  max_evaluations: 2000  # distinct joint state/friction candidates
   seed: 0  # sampling optimizers; independent of observation noise
   initial_friction: 0.15
   friction_bounds: [0.05, 1.0]
+  fit_initial_state: true  # CEM estimates pose + linear/angular velocity for every toss
+  release_state_frames: 3  # early noisy poses for direct pose/velocity guesses
+  release_state_radius: 3.0  # bounds in local noise-scaled correction coordinates
+  cem:
+    workers: 4  # parallel candidates; 1 for serial
+    population_size: 128
+    initial_std: 0.15  # normalized search spread around the observation-derived state
 
   # ONLY FOR MASS ESTIMATION/PUSH:
   initial_mass: 0.7
   mass_bounds: [0.4, 2.0]
 
 visualization:
-  parameters: truth # truth, initial, or estimated
+  parameters: estimated # truth, initial, or estimated
   zmq_url: tcp://127.0.0.1:6000
   fps: 60.0
   zoom: 3.0
 
 output:
   demo: results/mujoco_demo/trajectory.npz
-  simple: results/cube
-  mujoco: results/cube_mujoco
-
-bayesian:
-  walkers: 8      # walkers in one emcee ensemble
-  steps: 2000    # steps per walker, including burn-in
-  burn_in: 500   # discard these initial steps per walker
-  seed: 0
+  simple: results/cube_rgbd_native_observed
+  mujoco: results/cube_mujoco_rgbd_observed
