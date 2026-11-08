@@ -1,0 +1,16 @@
+source: results/joint_refinement_native
+output: results/joint_global_native
+workers: 4
+cma_es:
+  population_size: 16
+  sigma0: 0.05  # normalized state spread; friction starts broadly via global_indices
+  global_indices: [0]
+differential_evolution:
+  population_size: 128
+  initial_std: 0.05
+  global_indices: [0]
+repeat_seeds: [1, 2]
+repeat_cases:
+  - {motion: slow_flip, observation_seed: 1}
+  - {motion: low_glide, observation_seed: 0}
+  - {motion: low_glide, observation_seed: 1}

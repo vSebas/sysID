@@ -1,0 +1,23 @@
+output: results/joint_refinement_native
+motions: [slow_flip, tilted_3d, low_glide]
+observation_seeds: [0, 1]
+optimizer_seed: 0
+friction: 0.5
+workers: 4
+max_evaluations: 2000
+initial_state_warmup: 1000
+refinement_evaluations: 500
+methods: [cem, cem_dfols, cem_least_squares]
+# Both local solvers use coordinates normalized to [0, 1].
+dfols:
+  rhobeg: 0.05
+  rhoend: 0.0001
+least_squares:
+  absolute_step: 0.001
+reuse:
+  slow_flip:
+    0: results/cube_rgbd_native_observed/slow_flip/toss/friction_0.5
+  tilted_3d:
+    0: results/joint_state_native/1 - SINGLE TOSS/tilted_3d/friction_0.5/noise_0/dataset
+analysis:
+  validation_tosses: [sliding_toss, diagonal_spin]  # post-fit, exact-state physics-transfer diagnostics

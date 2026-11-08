@@ -1,0 +1,29 @@
+source: results/joint_tuned_native
+output: results/joint_followup_native
+parallel_jobs: 2
+workers: 4
+max_evaluations: 2000
+smoke_only: false
+search_seeds: [0, 1]
+adaptive_cases:
+  - {motion: slow_flip, observation_seed: 4}
+  - {motion: slow_flip, observation_seed: 5}
+  - {motion: tilted_3d, observation_seed: 4}
+  - {motion: tilted_3d, observation_seed: 5}
+  - {motion: low_glide, observation_seed: 4}
+  - {motion: low_glide, observation_seed: 5}
+profile_cases:
+  - {motion: slow_flip, observation_seed: 5}
+  - {motion: low_glide, observation_seed: 5}
+profile_grid: [0.20, 0.35, 0.50, 0.65, 0.85]
+profile_evaluations: 1000
+bundles:
+  A: {slow_flip: 101, tilted_3d: 102, low_glide: 103, oblique_drop: 104}
+  B: {slow_flip: 201, tilted_3d: 202, low_glide: 203, oblique_drop: 204}
+groups:
+  slow_flip: [slow_flip]
+  tilted_3d: [tilted_3d]
+  low_glide: [low_glide]
+  two_tosses: [tilted_3d, low_glide]
+  three_tosses: [slow_flip, tilted_3d, low_glide]
+methods: [cem_least_squares, differential_evolution, eki]

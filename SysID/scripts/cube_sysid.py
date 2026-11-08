@@ -124,8 +124,9 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
     joint = options.get("fit_initial_state", False)
     if not isinstance(joint, bool):
         raise ValueError("fit_initial_state must be true or false")
-    if joint and (options.get("optimizer") != "cem" or any(t["trial"].motion != "toss" for t in trains)):
-        raise ValueError("Joint initial-state fitting requires CEM and toss observations")
+    if joint and (config["simulator"] != "simple" or options.get("optimizer") not in ("cem", "cem_dfols", "cem_least_squares", "cma_es", "differential_evolution", "bads", "mads", "eki")
+                  or any(t["trial"].motion != "toss" for t in trains)):
+        raise ValueError("Joint initial-state fitting currently requires SIMPLE, a supported optimizer and toss observations")
     release_states = {}
     release_models = []
     initialization_started = time.perf_counter()
@@ -150,11 +151,11 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
             release_states[name] = dict(state=state, diagnostics=diagnostics)
     initialization_seconds = time.perf_counter() - initialization_started
     fit_mass = any(train["trial"].motion == "push" for train in trains)
-    workers = options.get("cem", {}).get("workers", 1) if options.get("optimizer") == "cem" else 1
+    workers = options.get("cem", {}).get("workers", 1) if options.get("optimizer") in ("cem", "cem_dfols", "cem_least_squares", "cma_es", "differential_evolution", "bads", "mads", "eki") else 1
     if type(workers) is not int or workers < 1:
         raise ValueError("estimation.cem.workers must be a positive integer.")
     if workers > 1 and (config["simulator"] != "simple" or fit_mass):
-        raise ValueError("Parallel CEM supports SIMPLE toss fits; use cem.workers: 1 for other fits.")
+        raise ValueError("Parallel population evaluation supports SIMPLE toss fits; use cem.workers: 1 for other fits.")
 
     initial = np.array([
         options["initial_mass"] if fit_mass else config["object"]["mass"],
@@ -170,7 +171,7 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
 
     search_initial, search_bounds = initial[active], bounds[:, active]
     if joint:
-        from release_state import joint_release_residual, corrected_release, state_from_trial
+        from release_state import joint_release_residual, corrected_release, state_from_trial, airborne_frames
         radius = float(options.get("release_state_radius", 3.0))
         if not np.isfinite(radius) or radius <= 0:
             raise ValueError("release_state_radius must be positive and finite")
@@ -181,9 +182,9 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
         # A full covariance needs enough elites for all search dimensions.
         minimum_population = int(np.ceil((len(search_initial)+1)/cem.get("elite_fraction", .25)))
         cem["population_size"] = max(cem.get("population_size", 64), minimum_population)
-        cem.setdefault("initial_std", .15)
+        cem.setdefault("initial_std", .05)
         cem["global_indices"] = [0]  # Search friction across its bounds; initialize states locally.
-        if options.get("max_evaluations", 100) < cem["population_size"]:
+        if options.get("optimizer") in ("cem", "cem_dfols", "cem_least_squares") and options.get("max_evaluations", 100) < cem["population_size"]:
             raise ValueError("Joint CEM needs max_evaluations >= its population_size")
     # State-aware caches never reuse a trajectory for a different initial state.
     caches = [{} for train in trains]
@@ -215,11 +216,52 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
           "Fitting mass and friction..." if fit_mass else
           f"Fitting friction (mass fixed at {initial[0]:.4f} kg)...", flush=True)
 
+    initialization_evaluations = 0
+    initialization_rollouts = 0
+    warmup_results = {}
+    warmup_budget = options.get("initial_state_warmup", 1000) if joint else 0
+    if type(warmup_budget) is not int or warmup_budget < 0:
+        raise ValueError("initial_state_warmup must be a nonnegative candidate budget")
+    if warmup_budget:
+        # State-only CEM against short airborne observations is smoother and cheaper.
+        # SIMPLE itself supplies these predictions; no ballistic trajectory is fitted.
+        from parallel_cem import CEMEvaluator
+        warm_started = time.perf_counter()
+        for i, (name, train, model) in enumerate(zip(names, trains, release_models)):
+            count = airborne_frames(train)
+            times = train["times"][:count]
+            duration = float(np.ceil(times[-1]/train["trial"].dt)*train["trial"].dt)
+            short = dict(train, times=times, positions=train["positions"][:count],
+                orientations=train["orientations"][:count], trial=replace(train["trial"], duration=duration))
+            warm_options = copy.deepcopy(options)
+            warm_options["optimizer"] = "cem"
+            warm_options["seed"] = options.get("initial_state_seed", options.get("seed", 0))
+            warm_options["max_evaluations"] = warmup_budget
+            # Keep initialization identical when tuning the later joint optimizer.
+            warm_options["cem"] = dict(population_size=128, elite_fraction=.25, initial_std=.15)
+            if warmup_budget < warm_options["cem"]["population_size"]:
+                raise ValueError("initial_state_warmup must be zero or >= population_size")
+            with CEMEvaluator(config, [short], workers, initial[1], [model]) as evaluator:
+                def state_batch(candidates):
+                    return evaluator.batch([np.r_[initial[1], candidate] for candidate in candidates])
+                warm = optimize(lambda values: state_batch([values])[0], np.zeros(12),
+                    np.array([[-radius]*12, [radius]*12]), warm_options,
+                    evaluate_batch=state_batch if workers > 1 else None)
+                initialization_rollouts += evaluator.rollouts + evaluator.preparation_rollouts
+            search_initial[1+12*i:1+12*(i+1)] = warm.x
+            initialization_evaluations += warm.nfev
+            warmup_results[name] = warm
+            release_states[name]["warmup"] = dict(frames=count, end_s=float(times[-1]),
+                parameter_evaluations=int(warm.nfev), objective_cost=float(warm.cost),
+                state=state_from_trial(corrected_release(train["trial"], model, warm.x)))
+        initialization_seconds += time.perf_counter() - warm_started
+        print(f"Initial-state CEM: {initialization_evaluations} short-flight evaluations", flush=True)
+
     parallel_rollouts = 0
     pool_startup_seconds = 0.0
     if workers > 1:
         from parallel_cem import CEMEvaluator
-        print(f"CEM: {workers} candidate workers", flush=True)
+        print(f"{options['optimizer']}: {workers} candidate workers", flush=True)
         with CEMEvaluator(config, trains, workers, initial[1], release_models=release_models or None) as evaluator:
             def evaluate_batch(candidates):
                 nonlocal requests
@@ -240,7 +282,7 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
             coordinates = result.x[1+12*i:1+12*(i+1)]
             trial = corrected_release(train["trial"], model, coordinates)
             if trial is None:
-                raise RuntimeError("CEM returned a release state intersecting the floor")
+                raise RuntimeError("Optimizer returned a release state intersecting the floor")
             train["trial"] = trial
             release_states[name].update(initial_state=model["state"], state=state_from_trial(trial),
                                         correction_coordinates=coordinates.tolist())
@@ -280,7 +322,7 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
             ),
         },
         "fitting_seconds": fitting_seconds,
-        "actual_training_rollouts": parent_rollouts + parallel_rollouts,
+        "actual_training_rollouts": parent_rollouts + parallel_rollouts + initialization_rollouts,
         "residual_requests": requests,
     }
 
@@ -292,10 +334,17 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
                        release_states=release_states, initialization_seconds=initialization_seconds)
 
     if joint:
-        summary.update(initial_state_source="jointly estimated from noisy poses with CEM",
+        summary.update(initial_state_source=f"jointly estimated from noisy poses with {result.method}",
             fitted_parameters=["friction", *state_from_trial(trains[0]["trial"]).keys()],
             search_dimensions=len(search_initial), state_dimensions_per_toss=12,
-            release_state_radius=radius, population_size=options["cem"]["population_size"])
+            release_state_radius=radius, population_size=int(result.population_size) if "population_size" in result else None,
+            initialization_population_size=128 if warmup_budget else 0,
+            initialization_evaluations=initialization_evaluations,
+            initialization_training_rollouts=initialization_rollouts,
+            total_parameter_evaluations=initialization_evaluations+int(result.nfev))
+
+    if "refinement" in result:
+        summary["refinement"] = result.refinement
 
     if "optimality" in result:
         summary["optimality"] = float(result.optimality)
@@ -306,6 +355,9 @@ def fit(config, simulate, version, dataset=None, plots=True, result_output=None)
     }
     if joint:
         predictions.update({f"{name}_release_basis": model["basis"] for name, model in zip(names, release_models)})
+        for name, warm in warmup_results.items():
+            predictions[f"{name}_initialization_parameters"] = warm.history_x
+            predictions[f"{name}_initialization_cost"] = warm.history_cost
     for name, train, initial_prediction, train_prediction in zip(
         names, trains, initial_predictions, train_predictions
     ):

@@ -1,0 +1,43 @@
+source_settings: experiments/joint_global.yaml
+source_root: results/joint_global_native
+baseline_root: results/joint_refinement_native
+output: results/joint_tuned_native
+parallel_jobs: 4  # independent fits, one candidate CPU each; four cores per batch; independent validation batches may overlap
+warmup_workers: 4
+max_evaluations: 2000
+smoke_evaluations: 160
+smoke_only: false  # switch off after the new SIMPLE adapters pass
+finalists: 2
+development:
+  - {motion: slow_flip, observation_seed: 0}
+  - {motion: low_glide, observation_seed: 1}
+  - {motion: tilted_3d, observation_seed: 0}
+validation_motions: [slow_flip, tilted_3d, low_glide]
+new_motion: oblique_drop
+configurations:
+  cem:
+    baseline: {cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.05}}
+    broad: {cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12}}
+    selective: {cem: {population_size: 128, elite_fraction: 0.125, initial_std: 0.12}}
+  differential_evolution:
+    baseline: {differential_evolution: {population_size: 128, initial_std: 0.05, global_indices: [0]}}
+    broad: {differential_evolution: {population_size: 64, initial_std: 0.12, global_indices: [0]}}
+    restart: {differential_evolution: {population_size: 128, initial_std: 0.10, global_indices: [0], restart_evaluations: 1000}}
+  cma_es:
+    baseline: {cma_es: {population_size: 16, sigma0: 0.05, global_indices: [0]}}
+    broad: {cma_es: {population_size: 32, sigma0: 0.12, global_indices: [0]}}
+  cem_dfols:
+    baseline: {refinement: {max_evaluations: 500}, dfols: {rhobeg: 0.05, rhoend: 0.0001}}
+    broad_refinement: {cem: {initial_std: 0.12}, refinement: {max_evaluations: 1000}, dfols: {rhobeg: 0.10, rhoend: 0.0001}}
+  cem_least_squares:
+    baseline: {refinement: {max_evaluations: 500}, least_squares: {absolute_step: 0.001}}
+    broad_refinement: {cem: {initial_std: 0.12}, refinement: {max_evaluations: 1000}, least_squares: {absolute_step: 0.01}}
+  bads:
+    local: {bads: {plausible_span: 0.10, global_indices: [0]}}
+    broad: {bads: {plausible_span: 0.25, global_indices: [0]}}
+  mads:
+    local: {mads: {initial_frame: 0.05}}
+    broad: {mads: {initial_frame: 0.15}}
+  eki:
+    baseline: {eki: {ensemble_size: 32, initial_std: 0.05, step: 1.0, global_indices: [0]}}
+    broad: {eki: {ensemble_size: 64, initial_std: 0.12, step: 10.0, global_indices: [0]}}

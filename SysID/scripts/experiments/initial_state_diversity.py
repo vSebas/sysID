@@ -24,6 +24,7 @@ def make_jobs(settings):
     base["simulation"].update(dt=.001,duration=2.,gravity_z=-9.81)
     base["observations"].update(hz=30.,noise_cm=.5,noise_deg=3.)
     base["estimation"].pop("release_state_frames",None)
+    base["estimation"]["fit_initial_state"] = False  # This study supplies exact release states.
     chosen=load_config(settings["cem_settings"])["cem"][0]
     base["estimation"].update(optimizer="cem",max_evaluations=settings["max_evaluations"],
         strict_budget=True,seed=settings["optimizer_seed"],cem={k:v for k,v in chosen.items() if k!="name"})

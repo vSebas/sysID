@@ -1,0 +1,13 @@
+source_settings: experiments/joint_global.yaml
+source_root: results/joint_global_native
+baseline_root: results/joint_refinement_native
+output: results/joint_global_native/8 - FRICTION PROFILE
+workers: 4
+cases:
+  - {motion: slow_flip, observation_seed: 0}
+  - {motion: low_glide, observation_seed: 1}
+friction_values: [0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 1.0]
+seeds: [0, 1]
+evaluations_per_run: 1000
+population_size: 64
+initial_std: 0.05

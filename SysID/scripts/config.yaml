@@ -33,18 +33,28 @@ observations:
   seed: 0
 
 estimation:
-  optimizer: cem  # least_squares, cem, differential_evolution, bo or cma_es
-  max_evaluations: 2000  # distinct joint state/friction candidates
+  optimizer: differential_evolution  # working joint-estimation reference; CEM remains available
+  max_evaluations: 2000  # full-trajectory joint state/friction candidates
+  initial_state_warmup: 1000  # per-toss state-only CEM on short flight; 0 disables
+  initial_state_seed: 0  # keep initialization fixed when changing the joint-search seed
   seed: 0  # sampling optimizers; independent of observation noise
   initial_friction: 0.15
   friction_bounds: [0.05, 1.0]
-  fit_initial_state: true  # CEM estimates pose + linear/angular velocity for every toss
+  fit_initial_state: true  # supported optimizers estimate pose + linear/angular velocity for every toss
   release_state_frames: 3  # early noisy poses for direct pose/velocity guesses
   release_state_radius: 3.0  # bounds in local noise-scaled correction coordinates
   cem:
-    workers: 4  # parallel candidates; 1 for serial
+    workers: 4  # shared CEM/CMA-ES/DE candidate pool; 1 for serial
     population_size: 128
-    initial_std: 0.15  # normalized search spread around the observation-derived state
+
+  differential_evolution:
+    population_size: 128
+    initial_std: 0.05  # state spread as a fraction of each bounds width
+    global_indices: [0]  # explore friction broadly around the state warm-up
+
+  # Optional local stage for cem_dfols or cem_least_squares (within max_evaluations).
+  refinement:
+    max_evaluations: 500
 
   # ONLY FOR MASS ESTIMATION/PUSH:
   initial_mass: 0.7

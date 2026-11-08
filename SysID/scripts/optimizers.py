@@ -1,22 +1,110 @@
 import numpy as np
-from scipy.optimize import OptimizeResult, least_squares
+from scipy.optimize import OptimizeResult, least_squares, differential_evolution
 from cma import CMAEvolutionStrategy
 from skopt import gp_minimize
 
 class _EvaluationLimit(Exception):
     pass
 
+def _refine_cem(residual, initial, bounds, options, evaluate_batch):
+    """CEM followed by local least squares, sharing one physical-evaluation budget."""
+    method = options["optimizer"]
+    budget = options.get("max_evaluations", 100)
+    local_budget = options.get("refinement", {}).get("max_evaluations", 500)
+    if type(local_budget) is not int or not 1 <= local_budget < budget:
+        raise ValueError("refinement.max_evaluations must be between 1 and max_evaluations - 1.")
+    lower, upper = np.asarray(bounds, dtype=float)
+    width = upper - lower
+    evaluated = {}
+    limit = budget
+    if budget-local_budget < options.get("cem", {}).get("population_size", 64):
+        raise ValueError("The CEM stage must have at least one population of evaluations.")
+
+    def evaluate(values):
+        key = tuple(np.asarray(values, dtype=float))
+        if key not in evaluated:
+            if len(evaluated) >= limit:
+                raise _EvaluationLimit
+            errors = np.asarray(residual(np.array(key)), dtype=float).ravel()
+            if not errors.size or not np.isfinite(errors).all():
+                raise ValueError("The objective must return finite, nonempty residuals.")
+            evaluated[key] = errors.copy()
+        return evaluated[key]
+
+    def batch(candidates):
+        errors = list(evaluate_batch(candidates))
+        if len(errors) != len(candidates):
+            raise ValueError("Batch evaluator returned the wrong number of residuals.")
+        for values, error in zip(candidates, errors):
+            evaluated[tuple(values)] = np.asarray(error, dtype=float).ravel().copy()
+        return errors
+
+    global_options = dict(options, optimizer="cem", max_evaluations=budget-local_budget)
+    global_result = optimize(evaluate, initial, bounds, global_options,
+                             evaluate_batch=batch if evaluate_batch is not None else None)
+    global_evaluations = len(evaluated)
+    limit = global_evaluations + local_budget
+    start = (global_result.x - lower) / width
+    settings = options.get("dfols" if method == "cem_dfols" else "least_squares", {})
+    message, success = "Local evaluation budget reached.", False
+
+    def normalized(values):
+        return evaluate(lower + np.asarray(values) * width)
+
+    try:
+        if method == "cem_dfols":
+            import dfols
+            local = dfols.solve(normalized, start, bounds=(np.zeros(len(start)), np.ones(len(start))),
+                maxfun=local_budget+1, rhobeg=settings.get("rhobeg", .05),
+                rhoend=settings.get("rhoend", 1e-4), objfun_has_noise=False, do_logging=False)
+            message, success = local.msg, local.flag == 0
+        else:
+            # Absolute probes in the unit box; one-sided differences near a bound.
+            step = float(settings.get("absolute_step", .001))
+            if not 0 < step < .5:
+                raise ValueError("least_squares.absolute_step must be between 0 and 0.5.")
+            def jacobian(values):
+                columns = []
+                for i in range(len(values)):
+                    left, right = values.copy(), values.copy()
+                    left[i] = values[i]-step if values[i] >= step else values[i]
+                    right[i] = values[i]+step if values[i] <= 1-step else values[i]
+                    columns.append((normalized(right)-normalized(left))/(right[i]-left[i]))
+                return np.column_stack(columns)
+            local = least_squares(normalized, start, bounds=(0., 1.), jac=jacobian,
+                                  max_nfev=local_budget+1)
+            message, success = local.message, local.success
+    except _EvaluationLimit:
+        pass
+
+    # Retain the best observed point, so refinement cannot worsen the CEM incumbent.
+    keys = list(evaluated)
+    costs = np.array([.5 * float(error @ error) for error in evaluated.values()])
+    best = keys[int(np.argmin(costs))]
+    return OptimizeResult(x=np.array(best), fun=evaluated[best], cost=float(costs.min()),
+        method=method, nfev=len(evaluated), history_x=np.array(keys), history_cost=costs,
+        success=success, message=str(message),
+        refinement=dict(method="dfols" if method == "cem_dfols" else "least_squares",
+            cem_evaluations=global_evaluations, local_evaluations=len(evaluated)-global_evaluations,
+            cem_cost=float(global_result.cost), final_cost=float(costs.min())),
+        population_size=global_result.population_size)
+
 def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
-    """Bounds limit each parameter. Optional CEM evaluate_batch preserves candidate order."""
+    """Bounds limit each parameter. Optional population batches preserve candidate order."""
     method = options.get("optimizer", "least_squares")
+    if method in ("cem_dfols", "cem_least_squares"):
+        return _refine_cem(residual, initial, bounds, options, evaluate_batch)
     budget = options.get("max_evaluations", 100)
     initial = np.asarray(initial, dtype=float)
     lower, upper = np.asarray(bounds, dtype=float)
     evaluated = {}
     settings = options.get(method, {})
     result = None
-    if evaluate_batch is not None and method != "cem":
-        raise ValueError("Batch evaluation currently supports CEM only.")
+    population_size = None
+    ensemble_trace = []
+    evaluation_limit = budget
+    if evaluate_batch is not None and method not in ("cem", "cma_es", "differential_evolution", "bads", "mads", "eki"):
+        raise ValueError("Unsupported batch optimizer.")
 
     def remember(key, errors):
         errors = np.asarray(errors, dtype=float).ravel()
@@ -28,7 +116,7 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
         values = np.asarray(values, dtype=float)
         key = tuple(values)
         if key not in evaluated:
-            if (options.get("strict_budget", False) or method == "cma_es") and len(evaluated) >= budget:
+            if (options.get("strict_budget", False) or method in ("cma_es", "differential_evolution", "bads", "mads", "eki")) and len(evaluated) >= budget:
                 raise _EvaluationLimit
             errors = residual(values) if evaluate_batch is None else list(evaluate_batch([values]))[0]
             remember(key, errors)
@@ -37,6 +125,23 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
     def cost(values):
         errors = evaluate(values)
         return 0.5 * float(errors @ errors)
+
+    def population_cost(candidates):
+        # Ordered batches share the same cache and hard physical-evaluation cap.
+        keys = [tuple(np.asarray(values, dtype=float)) for values in candidates]
+        missing = list(dict.fromkeys(key for key in keys if key not in evaluated))
+        remaining = evaluation_limit-len(evaluated)
+        dispatch = missing[:remaining]
+        if dispatch:
+            errors = (list(evaluate_batch([np.array(key) for key in dispatch])) if evaluate_batch is not None
+                      else [residual(np.array(key)) for key in dispatch])
+            if len(errors) != len(dispatch):
+                raise ValueError("Batch evaluator returned the wrong number of residuals.")
+            for key,error in zip(dispatch,errors):
+                remember(key,error)
+        if len(missing) > remaining:
+            raise _EvaluationLimit
+        return [cost(key) for key in keys]
 
     evaluate(initial)
     success = False
@@ -136,19 +241,69 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
         if initial.size == 1:
             # Avoid pycma's 1D bounded std-limit initialization bug; bounds still apply.
             cma_options["maxstd"] = np.inf
-        search = CMAEvolutionStrategy((initial - lower) / width, settings.get("sigma0", .3), cma_options)
+        start = (initial-lower)/width
+        sigma = settings.get("sigma0", .3)
+        if settings.get("global_indices"):
+            # Match observation-local state spread with broad friction exploration.
+            scales = np.ones(initial.size)
+            for index in settings["global_indices"]:
+                start[index] = .5
+                scales[index] = .5/sigma
+            cma_options.update(CMA_stds=scales.tolist(), maxstd=np.inf)
+        search = CMAEvolutionStrategy(start, sigma, cma_options)
+        population_size = search.popsize
         try:
             while not search.stop():
                 candidates = search.ask()
-                costs = [cost(lower + np.asarray(candidate) * width) for candidate in candidates]
+                costs = population_cost([lower + np.asarray(candidate) * width for candidate in candidates])
                 search.tell(candidates, costs)
             success = True
             message = f"CMA-ES stopped: {dict(search.stop())}"
         except _EvaluationLimit:
             pass
 
+    elif method == "differential_evolution":
+        rng = np.random.default_rng(options.get("seed",0))
+        population_size = settings.get("population_size",max(5,10*initial.size))
+        if type(population_size) is not int or population_size < 5:
+            raise ValueError("Differential evolution needs population_size >= 5.")
+        phase_budget=settings.get("restart_evaluations",budget)
+        if type(phase_budget) is not int or phase_budget<population_size:
+            raise ValueError("DE restart_evaluations must fit one population")
+        while len(evaluated)<budget:
+            center=np.array(min(evaluated,key=cost))
+            evaluation_limit=min(budget,len(evaluated)+phase_budget)
+            if "initial_std" in settings:
+                unit = np.clip(rng.normal((center-lower)/(upper-lower),
+                               settings["initial_std"],size=(population_size,initial.size)),0,1)
+                for index in settings.get("global_indices",[]):
+                    unit[:,index] = rng.uniform(0,1,population_size)
+            else:
+                unit = rng.uniform(0,1,(population_size,initial.size))
+            population = lower+unit*(upper-lower)
+            def map_cost(function,candidates):
+                return population_cost(list(candidates))
+            try:
+                search = differential_evolution(cost,list(zip(lower,upper)),
+                    init=population,x0=center,rng=rng,polish=False,updating="deferred",workers=map_cost,
+                    strategy=settings.get("strategy","best1bin"),
+                    mutation=settings.get("mutation",(.5,1.)),recombination=settings.get("recombination",.7),
+                    maxiter=int(np.ceil(phase_budget/population_size)))
+                success,message = search.success,search.message
+            except _EvaluationLimit:
+                pass
+            if phase_budget==budget:break
+
+    elif method in ("bads","mads","eki"):
+        from optimizer_extensions import search
+        if method=="eki":population_size=settings.get("ensemble_size",32)
+        try:
+            success,message=search(method,initial,lower,upper,options,cost,evaluate,population_cost,_EvaluationLimit,trace=ensemble_trace)
+        except _EvaluationLimit:
+            pass
+
     else:
-        raise ValueError("Choose least_squares, cem, bo or cma_es.")
+        raise ValueError("Choose a supported optimizer: least_squares, cem, bo, cma_es, differential_evolution, bads, mads or eki.")
 
     if method != "least_squares" or result is None:
         best = min(evaluated, key=cost)
@@ -157,6 +312,10 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
             success=success, message=message,
         )
 
+    if population_size is not None:
+        result.population_size = int(population_size)
+    if ensemble_trace:
+        result.ensemble_trace = ensemble_trace
     result.method = method
     result.nfev = len(evaluated)  # includes finite-difference probes
     result.history_x = np.array(list(evaluated))

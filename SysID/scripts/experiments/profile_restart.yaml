@@ -1,0 +1,7 @@
+profile_settings: experiments/friction_profile.yaml
+output: results/joint_global_native/9 - PROFILE WARM START
+workers: 4
+max_evaluations: 2000
+seeds: [0, 1]
+cases:
+  - {motion: low_glide, observation_seed: 1}

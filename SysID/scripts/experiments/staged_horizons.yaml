@@ -1,0 +1,17 @@
+source_settings: experiments/joint_global.yaml
+output: results/joint_global_native/5 - STAGED HORIZONS
+optimizer: differential_evolution
+optimizer_seed: 0
+prefix_extra_frames: [3, 9]
+evaluation_budgets: [500, 500, 1000]
+cases:
+  - {motion: slow_flip, observation_seed: 1}
+  - {motion: low_glide, observation_seed: 0}
+  - {motion: low_glide, observation_seed: 1}
+repeat_seeds: [1, 2]
+repeat_output: results/joint_global_native/6 - STAGED REPEATABILITY
+holdout:
+  output: results/joint_global_native/7 - OBSERVATION HOLDOUT
+  motions: [slow_flip, low_glide]
+  observation_seeds: [2, 3]
+  optimizer_seed: 0

@@ -1,0 +1,12 @@
+# Contact-free uniform cube: analytic motion is the reference.
+duration: 0.4               # seconds; keep the cube above the floor
+mass: 1.0                   # kg
+side: 0.10                  # m
+friction: 0.5               # irrelevant without contact
+gravity_z: -9.81            # m/s^2
+initial_position: [0, 0, 5]  # m
+initial_orientation_deg: [0, 0, 0]
+initial_linear_velocity: [1, 0, 1]  # world m/s
+spin_axis: [0, 1, 0]        # unit vector in world coordinates
+spins_rad_s: [0, 15, 50]
+timesteps: [0.001, 0.0005, 0.00025, 0.000125]

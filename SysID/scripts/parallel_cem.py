@@ -1,4 +1,4 @@
-"""Ordered SIMPLE CEM evaluation for friction and optional per-toss initial states."""
+"""Ordered SIMPLE population evaluation for friction and per-toss initial states."""
 import os
 # Spawned candidate workers inherit one thread per numerical library.
 for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -40,6 +40,19 @@ def _initialize(config, trains, initial, ready, release_models):
 def _evaluate(task):
     return _evaluator(task)
 
+def _replay(task):
+    from release_state import corrected_release,state_from_trial
+    from task import observe_poses
+    count,values=task;items=[]
+    for i,train in enumerate(_evaluator.trains[:count]):
+        trial=train["trial"]
+        if _evaluator.release_models is not None:
+            trial=corrected_release(trial,_evaluator.release_models[i],values[1+12*i:1+12*(i+1)])
+        if trial is None:raise ValueError("Cannot replay an invalid release state")
+        trajectory=cube_simple.rollout(trial,[_evaluator.config["object"]["mass"],float(values[0])],_evaluator.config)
+        items.append(dict(poses=observe_poses(trajectory,train["times"],"simple"),state=state_from_trial(trial)))
+    return items
+
 class CEMEvaluator:
     """Set trial_count for each cumulative update; reuse the pool across updates.
 
@@ -80,6 +93,18 @@ class CEMEvaluator:
         results=self.pool.map(_evaluate,tasks,chunksize=1) if self.pool else [self.local(task) for task in tasks]
         self.rollouts+=sum(calls for _,calls in results)
         return [errors for errors,_ in results]
+
+    def replay(self,candidates):
+        """Return simulated poses/states using the same worker context as fitting."""
+        tasks=[(self.trial_count,np.asarray(x,dtype=float)) for x in candidates]
+        if self.pool:
+            result=self.pool.map(_replay,tasks,chunksize=1)
+        else:
+            global _evaluator
+            _evaluator=self.local
+            result=[_replay(task) for task in tasks]
+        self.rollouts+=len(tasks)*self.trial_count
+        return result
 
     def residual(self, values):
         return self.batch([values])[0]

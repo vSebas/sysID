@@ -1,0 +1,9 @@
+# Experimental free-motion methods; contact steps always remain native SIMPLE.
+methods: [native, rk2, rk4, implicit_midpoint]
+timesteps: [0.001, 0.0005, 0.00025]
+spins_rad_s: [0, 15, 50]
+free_duration: 0.4
+extra_native_timesteps: [0.000125, 0.0000625, 0.00003125]
+# Generality check: nonspherical inertia, with constant angular momentum/energy.
+asymmetric_dimensions: [0.10, 0.07, 0.04]
+asymmetric_spin_world: [12, 18, 8]

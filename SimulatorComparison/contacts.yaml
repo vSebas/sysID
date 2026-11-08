@@ -1,0 +1,33 @@
+# Passive cube-floor diagnostics. No measurement noise or parameter fitting.
+mass: 1.0
+side: 0.10
+friction: 0.5
+gravity_z: -9.81
+timesteps: [0.001, 0.0005, 0.00025, 0.000125]
+mujoco_stiff_timeconst: 0.005
+cases:
+  rest:
+    duration: 0.5
+    initial_position: [0, 0, 0.050000001]
+  frictionless_slide:
+    duration: 0.6
+    friction: 0.0
+    initial_position: [0, 0, 0.050000001]
+    initial_linear_velocity: [1, 0, 0]
+  coulomb_slide:
+    duration: 0.6
+    initial_position: [0, 0, 0.050000001]
+    initial_linear_velocity: [1, 0, 0]
+  normal_drop:
+    duration: 0.8
+    friction: 0.0
+    initial_position: [0, 0, 0.3]
+  tilted_drop:
+    duration: 1.0
+    initial_position: [0, 0, 0.3]
+    initial_orientation_deg: [25, 30, 15]
+  fast_toss:
+    duration: 1.2
+    initial_position: [0, 0, 0.35]
+    initial_linear_velocity: [1, 0, 1]
+    initial_angular_velocity: [0, 50, 0]
