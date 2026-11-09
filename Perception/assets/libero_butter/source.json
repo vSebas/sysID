@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/Lifelong-Robot-Learning/LIBERO",
+  "commit": "8f1084e3132a39270c3a13ebe37270a43ece2a01",
+  "xml_visual_scale": [
+    0.0075,
+    0.0075,
+    0.0075
+  ],
+  "scaled_obj_extents_m": [
+    0.07747601999999999,
+    0.039619785000000005,
+    0.01795221
+  ],
+  "note": "Nominal simulated asset geometry, not measured dimensions of the physical box. The XML references visual/butter_vis.msh; these bounds are from the accompanying butter.obj, not a runtime compiled-mesh audit.",
+  "files": {
+    "butter.xml": {
+      "sha256": "2d0d3ffd627243007e8bd8106140f9b5abbf6115a30a59c21405e8c26ffb8aa9",
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/butter.xml"
+    },
+    "butter.obj": {
+      "sha256": "4d32a23384f059ee79cc6c9d4d18d2d12c171c13bd89aaa4829a332123a1bd4a",
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/butter.obj"
+    },
+    "hope_butter_coll.obj": {
+      "sha256": "94387d912d7336b192dd553d426652d1ab7b5a49c3f326d7a2e2e785ae45efaa",
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/hope_butter_coll.obj"
+    }
+  }
+}

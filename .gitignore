@@ -24,3 +24,10 @@ Thumbs.db
 
 # Archived experiment data and retired outputs
 SysID/archive/
+
+# Perception runtime, source videos and generated outputs
+Perception/.venv/
+Perception/external/
+Perception/checkpoints/
+Perception/data/
+Perception/results/

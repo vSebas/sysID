@@ -1,0 +1,207 @@
+{
+  "rigid_box_holdout": [
+    {
+      "intrinsics": "stream",
+      "baseline_m": 0.8019380968329242,
+      "conditional_box_face_m": [
+        0.09623377402917657,
+        0.047341078981755824
+      ],
+      "relative_R": [
+        [
+          0.6686996377152692,
+          0.6593238437689108,
+          -0.3437046167238018
+        ],
+        [
+          -0.38712025002150563,
+          0.7033906835197318,
+          0.5961371137254681
+        ],
+        [
+          0.634806038521022,
+          -0.265581654817183,
+          0.7255947064869017
+        ]
+      ],
+      "relative_t": [
+        0.4578903982611993,
+        -0.16260077924505417,
+        0.6379671472114484
+      ],
+      "table_plane_consistency": {
+        "normal_disagreement_deg": 2.0647198220447742,
+        "face_centre_plane_separation_m": 0.0032316672779309254,
+        "poses": [
+          {
+            "frame": 90,
+            "normal": [
+              -0.1555523673916038,
+              0.5236730014051987,
+              0.8375977844993012
+            ],
+            "position_top_camera_m": [
+              -0.21114195155210813,
+              -0.06877920313228827,
+              0.818911590149678
+            ]
+          },
+          {
+            "frame": 410,
+            "normal": [
+              -0.13616956927869914,
+              0.5506198177436351,
+              0.8235749296271831
+            ],
+            "position_top_camera_m": [
+              -0.13476682154414313,
+              -0.07889701156145162,
+              0.8427574400502368
+            ]
+          }
+        ],
+        "note": "Conditional two-pose consistency check; box assumed flat on locally similar table covering, not independent plane ground truth."
+      }
+    }
+  ],
+  "sharp_face_alignment": [
+    {
+      "frame": 90,
+      "top_corners": [
+        [
+          170.65853881835938,
+          210.52066040039062
+        ],
+        [
+          134.815185546875,
+          160.2730255126953
+        ],
+        [
+          167.25828552246094,
+          147.0401153564453
+        ],
+        [
+          204.41543579101562,
+          195.2774658203125
+        ]
+      ],
+      "side_initial": [
+        [
+          347.0,
+          445.0
+        ],
+        [
+          293.0,
+          443.0
+        ],
+        [
+          294.0,
+          422.0
+        ],
+        [
+          348.0,
+          425.0
+        ]
+      ],
+      "side_corners": [
+        [
+          347.1869201660156,
+          442.72772216796875
+        ],
+        [
+          291.9781799316406,
+          436.4909973144531
+        ],
+        [
+          295.4013366699219,
+          419.6768798828125
+        ],
+        [
+          348.51519775390625,
+          424.7723388671875
+        ]
+      ],
+      "photometric_correlation": 0.8577715363760763,
+      "corner_adjustment_px": 6.588719844818115
+    },
+    {
+      "frame": 410,
+      "top_corners": [
+        [
+          235.0992889404297,
+          143.1409912109375
+        ],
+        [
+          256.0420837402344,
+          195.33265686035156
+        ],
+        [
+          221.1045684814453,
+          201.5931396484375
+        ],
+        [
+          202.30735778808594,
+          150.2285614013672
+        ]
+      ],
+      "side_initial": [
+        [
+          317.0,
+          397.0
+        ],
+        [
+          369.0,
+          406.0
+        ],
+        [
+          363.0,
+          425.0
+        ],
+        [
+          311.0,
+          416.0
+        ]
+      ],
+      "side_corners": [
+        [
+          320.3963317871094,
+          394.7606201171875
+        ],
+        [
+          368.0457763671875,
+          407.0343322753906
+        ],
+        [
+          359.5478210449219,
+          421.5688171386719
+        ],
+        [
+          311.6772155761719,
+          409.05401611328125
+        ]
+      ],
+      "photometric_correlation": 0.9076728990621475,
+      "corner_adjustment_px": 6.978919506072998
+    }
+  ],
+  "box_height": {
+    "height_m": 0.026000000000000002,
+    "mean_reference_mask_iou": 0.8711455355031811,
+    "individual_height_m": [
+      0.026000000000000002,
+      0.0225
+    ],
+    "sources": [
+      "run11 top/side frame90",
+      "run11 top/side frame410"
+    ],
+    "near_optimum_height_range_m": [
+      0.023,
+      0.0275
+    ],
+    "note": "One common cuboid height from four resting-view silhouettes. Near-optimum range is a mask-fit sensitivity range, not a confidence interval. All dimensions conditional on recorded baseline and camera model."
+  },
+  "scale_status": "Metadata baseline 0.8019380968 m retained, not estimated or independently validated. Intrinsic hypotheses imply different physical box sizes; do not call absolute scale verified.",
+  "source_report": "results/table_releases/calibration_validation.json",
+  "source_sha256": "268c814305f228141bb1b5c90bd983dd1448edae74dc67931c838185429265e3"
+}

@@ -1,0 +1,32 @@
+# Real-video adapter: run11 butter-box table releases -> SIMPLE rectangular-box scene -> EKI over joint friction + per-toss initial state.
+# Everything here is exploratory and conditional on the recorded stereo scale, the uniform-density COM and the assumed weights below.
+observations: ../results/table_releases/run11_all_throws/observations.npz   # relative to this file's directory (Perception/configs/), or absolute
+output: ../results/video_sysid
+sysid_scripts: ../../SysID/scripts     # Physics-Grounded_WMs/SysID/scripts: optimizers.py / optimizer_extensions.py (EKI); env VIDEO_SYSID_SCRIPTS overrides
+throws:                                # name -> throw_index in observations.npz and the reviewed post-release interval [start, end) in top frames
+  throw_02: {index: 1, frames: [84, 97]}
+  throw_04: {index: 3, frames: [159, 177]}
+min_rows_per_throw: 6
+box:
+  dimensions_m: [0.09623377402917657, 0.047341078981755824, 0.026]   # must match box_dimensions_m in the NPZ (conditional scale)
+  mass_kg: 0.25                        # assumed; a passive free box does not identify mass, it scales nothing observable here
+  com: uniform_density_geometric_center
+gravity_m_s2: 9.81                     # along -z of the table frame (z points up out of the table)
+dt: 0.001                              # SIMPLE step; the simulated trajectory is interpolated at the actual capture times
+contact_penetration_tolerance_m: 0.008 # initial poses may already be in contact; deeper interpenetration is rejected, not corrected
+friction:
+  bounds: [0.05, 1.0]
+  initial: 0.4
+initial_state:                         # per toss: 12 coordinates around the first valid post-release pose and its finite-difference velocity
+  position_m: 0.02                     # +- perturbation of the observed COM position
+  rotation_rad: 0.2                    # +- perturbation (rotation vector, world frame) of the observed orientation
+  linear_velocity_m_s: 1.0             # +- around the finite-difference world linear velocity (two first rows)
+  angular_velocity_rad_s: 12.0         # +- around the finite-difference world angular velocity
+observation_weights:                   # assumed whitening scales, not measured noise; no synthetic noise is added anywhere
+  position_m: 0.005
+  rotation_rad: 0.05
+optimizer:
+  optimizer: eki
+  max_evaluations: 1200                # total rollouts across the ensemble (iterations = max_evaluations / ensemble_size)
+  seed: 0
+  eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}   # adaptive EKI/DMC from optimizer_extensions, not fixed-step; ensemble must exceed 1 + 12 * throws

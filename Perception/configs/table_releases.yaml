@@ -1,0 +1,299 @@
+dataset: data/collection216/run11
+output: results/table_releases/run11_all_throws
+max_points: 64
+intrinsics: stream
+max_reprojection_px: 3.0
+max_epipolar_px: 3.0
+segmentation:
+  backend: sam2
+  checkpoint: checkpoints/sam2.1_hiera_tiny.pt
+table_x_axis:
+- 1.0
+- 0.0
+- 0.0
+clips:
+- name: throw_01
+  start: 30
+  end: 55
+  reference_frame: 39
+  post_release:
+  - 34
+  - 49
+  reference_corners:
+    top:
+    - - 110.0
+      - 295.0
+    - - 187.0
+      - 263.0
+    - - 208.0
+      - 298.0
+    - - 126.0
+      - 333.0
+    side:
+    - - 389.0
+      - 507.0
+    - - 390.0
+      - 456.0
+    - - 421.0
+      - 459.0
+    - - 422.0
+      - 510.0
+  reference_note: Manual face corners; vertex pairing initialized by fixed stereo
+    geometry. Partial or occluded vertices approximate.
+  validation_frames:
+  - 35
+- name: throw_02
+  start: 80
+  end: 100
+  reference_frame: 90
+  post_release:
+  - 84
+  - 97
+  reference_corners:
+    top:
+    - - 170.65853881835938
+      - 210.52066040039062
+    - - 134.815185546875
+      - 160.2730255126953
+    - - 167.25828552246094
+      - 147.0401153564453
+    - - 204.41543579101562
+      - 195.2774658203125
+    side:
+    - - 347.1869201660156
+      - 442.72772216796875
+    - - 291.9781799316406
+      - 436.4909973144531
+    - - 295.4013366699219
+      - 419.6768798828125
+    - - 348.51519775390625
+      - 424.7723388671875
+  reference_note: Previously image-refined reference; tracking window excludes pickup
+    context.
+  validation_frames:
+  - 84
+  - 85
+  - 86
+- name: throw_03
+  start: 115
+  end: 143
+  reference_frame: 125
+  post_release:
+  - 122
+  - 134
+  reference_corners:
+    top:
+    - - 88.0
+      - 202.0
+    - - 163.0
+      - 215.0
+    - - 151.0
+      - 244.0
+    - - 72.0
+      - 232.0
+    side:
+    - - 302.6007385253906
+      - 472.27117919921875
+    - - 350.7403564453125
+      - 448.9097595214844
+    - - 366.6518859863281
+      - 463.35455322265625
+    - - 323.3685302734375
+      - 485.69842529296875
+  reference_note: Manual face corners; vertex pairing initialized by fixed stereo
+    geometry. Partial or occluded vertices approximate.
+  validation_frames:
+  - 123
+- name: throw_04
+  start: 153
+  end: 185
+  reference_frame: 165
+  post_release:
+  - 159
+  - 177
+  reference_corners:
+    top:
+    - - 125.0
+      - 200.0
+    - - 200.0
+      - 187.0
+    - - 208.0
+      - 216.0
+    - - 130.0
+      - 230.0
+    side:
+    - - 320.0
+      - 455.0
+    - - 337.0
+      - 424.0
+    - - 364.0
+      - 430.0
+    - - 350.0
+      - 462.0
+  reference_note: Manual face corners; vertex pairing initialized by fixed stereo
+    geometry. Partial or occluded vertices approximate.
+  validation_frames:
+  - 161
+- name: throw_05
+  start: 200
+  end: 235
+  reference_frame: 215
+  post_release:
+  - 209
+  - 226
+  reference_corners:
+    top:
+    - - 123.24119567871094
+      - 137.11135864257812
+    - - 137.36647033691406
+      - 88.1948013305664
+    - - 169.62908935546875
+      - 91.25460052490234
+    - - 162.48727416992188
+      - 143.79080200195312
+    side:
+    - - 265.5053405761719
+      - 432.14556884765625
+    - - 230.865478515625
+      - 407.78961181640625
+    - - 250.06973266601562
+      - 397.0049743652344
+    - - 286.6162414550781
+      - 419.40008544921875
+  reference_note: Independent per-camera image-template initialization
+  validation_frames:
+  - 210
+- name: throw_06
+  start: 245
+  end: 279
+  reference_frame: 260
+  post_release:
+  - 255
+  - 270
+  unavailable_reason: 'No usable two-view reference: resting object outside side-camera
+    field of view.'
+- name: throw_07
+  start: 281
+  end: 298
+  reference_frame: 295
+  post_release:
+  - 286
+  - 298
+  reference_corners:
+    top:
+    - - 173.05758666992188
+      - 155.95843505859375
+    - - 230.41725158691406
+      - 191.13201904296875
+    - - 208.49383544921875
+      - 213.14971923828125
+    - - 148.48927307128906
+      - 177.7585906982422
+    side:
+    - - 304.5126953125
+      - 421.1654968261719
+    - - 354.9273986816406
+      - 414.1180419921875
+    - - 363.6352233886719
+      - 429.7524108886719
+    - - 311.4268493652344
+      - 439.03533935546875
+  reference_note: Visually initialized and photometrically refined; uniformly distributed
+    face queries reviewed in both cameras.
+  validation_frames:
+  - 286
+  - 287
+  query_layout: grid
+- name: throw_08
+  start: 320
+  end: 355
+  reference_frame: 340
+  post_release:
+  - 331
+  - 345
+  reference_corners:
+    top:
+    - - 185.56512451171875
+      - 192.7647247314453
+    - - 106.60758972167969
+      - 199.62440490722656
+    - - 104.59000396728516
+      - 171.0311279296875
+    - - 180.59573364257812
+      - 164.3643341064453
+    side:
+    - - 335.0
+      - 432.0
+    - - 318.0
+      - 464.0
+    - - 285.0
+      - 454.0
+    - - 299.0
+      - 424.0
+  reference_note: Manual face corners; vertex pairing initialized by fixed stereo
+    geometry. Partial or occluded vertices approximate.
+  validation_frames:
+  - 332
+- name: throw_09
+  start: 357
+  end: 391
+  reference_frame: 375
+  post_release:
+  - 365
+  - 381
+  reference_corners:
+    top:
+    - - 177.74122619628906
+      - 182.12171936035156
+    - - 138.54864501953125
+      - 136.57518005371094
+    - - 168.4829864501953
+      - 122.7177963256836
+    - - 209.21156311035156
+      - 166.73446655273438
+    side:
+    - - 327.21759033203125
+      - 429.44140625
+    - - 273.29638671875
+      - 426.0453186035156
+    - - 275.5000915527344
+      - 410.00738525390625
+    - - 327.55340576171875
+      - 412.435546875
+  reference_note: Independent per-camera image-template initialization
+  validation_frames:
+  - 370
+- name: throw_10
+  start: 397
+  end: 439
+  reference_frame: 410
+  post_release:
+  - 405
+  - 439
+  reference_corners:
+    top:
+    - - 235.0992889404297
+      - 143.1409912109375
+    - - 256.0420837402344
+      - 195.33265686035156
+    - - 221.1045684814453
+      - 201.5931396484375
+    - - 202.30735778808594
+      - 150.2285614013672
+    side:
+    - - 320.3963317871094
+      - 394.7606201171875
+    - - 368.0457763671875
+      - 407.0343322753906
+    - - 359.5478210449219
+      - 421.5688171386719
+    - - 311.6772155761719
+      - 409.05401611328125
+  reference_note: Previously image-refined reference
+  validation_frames:
+  - 406
+recommended_throws:
+- throw_02
+- throw_04
+- throw_07
+calibration_file: assets/collection216/calibration.json
