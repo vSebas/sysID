@@ -4,10 +4,10 @@ from pathlib import Path
 import cv2,numpy as np,torch,yaml
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
-from calibration import capture_times,read_frame,load_cameras,epipolar,face_to_com
-from tracking import segment,queries,track
+from support.calibration import capture_times,read_frame,load_cameras,epipolar,face_to_com
+from support.tracking import segment,queries,track
 
-ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
+ROOT=Path(__file__).resolve().parents[2]   # Perception/ (this file lives in Perception/scripts/support/)
 
 def project(points,pose,K):
     xyz=points@pose[:3,:3].T+pose[:3,3]

@@ -1,6 +1,6 @@
 """All-run object tracking: SAM2 silhouettes per view and silhouette-fitted primitive poses where observable.
 
-Usage (from Perception/): .venv/bin/python scripts/all_runs.py [run1,run9,...]   (default: every run in configs/all_runs.yaml)
+Usage (from Perception/): PYTHONPATH=scripts .venv/bin/python -m support.all_runs [run1,run9,...]   (default: every run in configs/all_runs.yaml)
 
 Per run and camera the full video is processed in bounded SAM2 windows with resumable, fingerprinted caches.
 Every window is conditioned on the camera's first configured seed (its exact image plus its box/clicks, decoded
@@ -20,9 +20,9 @@ from pathlib import Path
 import cv2,numpy as np,torch,yaml
 from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
-from calibration import capture_times,load_cameras
+from support.calibration import capture_times,load_cameras
 
-ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
+ROOT=Path(__file__).resolve().parents[2]   # Perception/ (this file lives in Perception/scripts/support/)
 CAMERAS=("top","side");W,H=640,480
 ALGORITHM="sam2-anchor-carry-v5"   # bump when the mask pipeline changes; invalidates window caches (v5: the first seed's image+prompt conditions every window; empty anchors no longer skip SAM2)
 

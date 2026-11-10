@@ -352,7 +352,11 @@ def main():
     ap.add_argument("--recover-from", help="m3t --manual-boxes: per-frame RGB candidate NPZ (megapose_manual.npz) for box-gated re-initialisation")
     ap.add_argument("--event", help="m3t --init-from: one release->settling event (clip.events or manual_control.events name); fresh tracker, "
                     "tracking restricted to [start, track_end), earliest proper candidate from that event only (box-gated only with --manual-boxes); excludes --recover-from")
+    ap.add_argument("--init-frame", type=int, help="m3t --init-from: use the candidate at this top frame instead of the earliest usable one (must itself be usable)")
+    ap.add_argument("--backward", action="store_true", help="m3t --event: after the forward pass, a second fresh tracker initialised at the same frame tracks backwards to the event start "
+                    "(rows before the init frame get status 'tracked backward'; time order reversed, so these are not causal/online estimates)")
     a = ap.parse_args()
+    if a.backward and not a.event: ap.error("--backward needs --event")
     if a.recover_from and not a.manual_boxes: ap.error("--recover-from requires --manual-boxes")
     if a.event and (a.recover_from or not (a.init_from and a.backend == "m3t")): ap.error("--event needs m3t --init-from and excludes --recover-from")
     manual = bool(a.manual_boxes)  # True: hand-checked top boxes gate the init and are measured; False: no box check is invented
@@ -371,6 +375,7 @@ def main():
     if meta.get("shape") == "annulus":  # outer/inner edge loops; projected box = outer silhouette bounds
         an = meta["annulus"]; ang = np.linspace(0, 2 * np.pi, 36, endpoint=False)
         verts = np.concatenate([np.stack([r * np.cos(ang), r * np.sin(ang), np.full(36, z)], 1) for r in (an["outer_radius"], an["inner_radius"]) for z in (an["height"] / 2, -an["height"] / 2)])
+    elif meta.get("shape") == "mesh": verts = np.array(meta["outline_points"], float)  # outline rings of the asset mesh (footprint + rim); projected box = their bounds
     else: verts = np.array([[x, y, z] for x in (-dims[0] / 2, dims[0] / 2) for y in (-dims[1] / 2, dims[1] / 2) for z in (-dims[2] / 2, dims[2] / 2)])
     mc = clip_cfg.get("manual_control") if a.manual_boxes else None
     if a.manual_boxes and not mc: raise SystemExit(f"{a.clip}: --manual-boxes but no manual_control in the config")
@@ -387,8 +392,10 @@ def main():
         else: ok_f = sorted(cands)  # no manual boxes: earliest proper candidate, no invented box check
         if not ok_f: raise SystemExit(f"--init-from {a.init_from}: no usable initialisation" + (f" in the physical fit window [{mc['start']},{init_hi})" if a.event else f" inside [{mc['start']},{mc['end']})" if mc else "")
                                       + (" passing the box gate" if manual else "") + "; a resting/context candidate is not allowed to fabricate motion coverage")
-        f0 = ok_f[0]; init = dict(available=True, top_frame=f0, clip_index=lookup[f0], time_s=float(tt[lookup[f0]]), top_from_object=cands[f0].tolist(),
-                    source=dict(name="init-from", path=a.init_from, frame_id=f0, box_gate_iou=min_recov if manual else None, manual_check=manual, note="image-derived backend output, not ground truth"))
+        if a.init_frame is not None and a.init_frame not in ok_f: raise SystemExit(f"--init-frame {a.init_frame}: not a usable candidate (usable: {ok_f})")
+        f0 = ok_f[0] if a.init_frame is None else a.init_frame
+        init = dict(available=True, top_frame=f0, clip_index=lookup[f0], time_s=float(tt[lookup[f0]]), top_from_object=cands[f0].tolist(),
+                    source=dict(name="init-from", path=a.init_from, frame_id=f0, explicit_init_frame=a.init_frame, box_gate_iou=min_recov if manual else None, manual_check=manual, note="image-derived backend output, not ground truth"))
         print(f"  init from {a.init_from} frame {f0}")
     if a.frame is not None: sel = np.flatnonzero(tids == a.frame)
     if a.limit: sel = sel[:a.limit]
@@ -407,9 +414,9 @@ def main():
                     manual_check=manual, window=None if not mc else [int(mc["start"]), int(mc["end"])],
                     manual_control=None if not manual else dict(window=[int(mc["start"]), int(mc["end"])], min_track_box_iou=min_track, min_recovery_box_iou=min_recov,
                         boxes_top={int(k): v for k, v in mbox.items()}, note="hand-checked 2D top boxes: consistency references only, never 6-D ground truth"),
-                    event=None if not a.event else dict(mc["event"], init_frame=init["top_frame"], candidate_source=str(a.init_from), manual_check=manual,
+                    backward=bool(a.backward), event=None if not a.event else dict(mc["event"], init_frame=init["top_frame"], candidate_source=str(a.init_from), manual_check=manual, backward=bool(a.backward),
                         reference_face_frames=[int(r["top_frame"]) for r in mc["reference_face"]],
-                        fit_range=[max(int(mc["event"]["start"]), int(init["top_frame"])), int(mc["event"]["fit_end"])], track_range=[int(mc["start"]), int(mc["end"])],
+                        fit_range=[int(mc["event"]["start"]) if a.backward else max(int(mc["event"]["start"]), int(init["top_frame"])), int(mc["event"]["fit_end"])], track_range=[int(mc["start"]), int(mc["end"])],
                         note="independent image-derived init per event, no rest/velocity priors; frames in [fit_end, track_end) are validation context, not fit data"
                              + ("" if manual else "; no manual box check: init is the earliest proper time-matched candidate, unverified against 2D annotations")))
     manual_box = np.array([mbox.get(int(tids[i])) or [np.nan] * 4 for i in sel], float).reshape(n, 4)
@@ -426,7 +433,7 @@ def main():
                 sel = np.insert(sel, start, init_idx); n += 1; poses = np.full((n, 4, 4), np.nan); valid = np.zeros(n, bool); per_frame = np.full(n, np.nan)
                 returned = np.zeros(n, bool); box_iou = np.full(n, np.nan); status = np.array(["not run"] * n, dtype=object)
                 manual_box = np.array([mbox.get(int(tids[i])) or [np.nan] * 4 for i in sel], float).reshape(n, 4)
-            settings["notes"].append(f"frames before init frame {init['top_frame']} are left missing on purpose")
+            settings["notes"].append(f"frames before init frame {init['top_frame']} are " + ("tracked backward by a second fresh tracker (see below)" if a.backward else "left missing on purpose"))
         views = ["top"] + (["side"] if a.views == "top+side" else [])
         Ks = dict(top=K_top, side=K_side); w_from_c = dict(top=np.eye(4), side=_inv(side_from_top))
         if "side" in views: settings["notes"].append("side images are the nearest capture in time, not synchronised with top")
@@ -473,6 +480,26 @@ def main():
             returned[k] = np.isfinite(poses[k]).all(); status[k] = st; per_frame[k] = time.perf_counter() - t1
             if recov is None: valid[k] = returned[k]  # control arm: availability only; box_consistent is separate
             else: valid[k] = bool(returned[k] and box_iou[k] >= min_track)  # recovery arm: gated by box consistency, still not accuracy
+        if a.backward and start > 0 and init.get("available"):  # second fresh tracker from the same init image/pose, stepping towards the event start
+            settings["notes"].append(f"rows {int(tids[sel[0]])}-{int(tids[sel[start - 1]])} were tracked BACKWARD from the init frame {init['top_frame']} by a second fresh tracker (reverse time order, not causal)")
+            tracker = M3TTracker(mesh, {v: Ks[v] for v in views}, {v: w_from_c[v] for v in views}, np.array(init["top_from_object"]), out / "backends" / "m3t_cache", texture=a.texture)
+            i0 = int(sel[start]); imgs = {"top": read("top", int(tids[i0]))}
+            if "side" in views: imgs["side"] = read("side", sids[nearest[i0]])
+            try: tracker.initialize(imgs)
+            except Exception as e:  # noqa: BLE001
+                log.append(dict(frame=int(tids[i0]), error=repr(e))); settings["notes"].append("backward initialisation failed; earlier rows left missing"); tracker = None
+            for k in range(start - 1, -1, -1):
+                if tracker is None: break
+                i = int(sel[k]); f = int(tids[i]); imgs = {"top": read("top", f)}
+                if "side" in views: imgs["side"] = read("side", sids[nearest[i]])
+                t1 = time.perf_counter()
+                try: poses[k] = tracker.step(imgs); st = "tracked backward" + (", unverified (no manual check)" if not manual else "")
+                except Exception as e:  # noqa: BLE001
+                    log.append(dict(frame=f, error=repr(e))); traceback.print_exc(); st = "exception"; poses[k] = np.nan
+                pb = _proj_box(poses[k], K_top, verts) if np.isfinite(poses[k]).all() else None
+                if pb is not None and mbox.get(f) is not None: box_iou[k] = _box_iou(pb, mbox[f])
+                returned[k] = np.isfinite(poses[k]).all(); status[k] = st; per_frame[k] = time.perf_counter() - t1
+                valid[k] = returned[k] if recov is None else bool(returned[k] and box_iou[k] >= min_track)  # same gate as the forward pass (control arm: availability; recovery arm: box-consistent)
     else:
         masks = None
         if (out / "masks.npz").exists():

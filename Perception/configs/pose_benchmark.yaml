@@ -1,12 +1,20 @@
 dataset_root: data/collection216
 output_root: results/pose_benchmark
 calibration_file: assets/collection216/calibration.json
-intrinsics: stream            # same camera model as all_runs.py / table_releases.py; side_from_top from rigid_box_holdout
+intrinsics: stream            # same camera model as support/all_runs.py / support/table_releases.py; side_from_top from rigid_box_holdout
 side_margin_s: 0.05           # side captures exported from first top capture - margin to last top capture + margin
 evaluate:
   orthogonality_tol: 1.0e-3   # max |R^T R - I| and |det R - 1| for a rotation to count as valid
   time_tol_s: 1.0e-3          # backend times must equal the hardware capture times at the reported frames
   # image visibility (per-view inside fraction) is reported as a diagnostic only; it never gates a pose
+review_video:                 # mode `review`: one final run11 top+side overlay from the canonical per-event backend; roles below, statuses from the clip's events review
+  clip: run11_events_30_439
+  backend: "m3t_event_{event}_textured_face_top_side.npz"   # canonical backend; an event without this file is rendered without any pose
+  backend_overrides: {throw08: m3t_event_throw08_face_corners_top_side.npz}   # throw08 retry 2026-11-10: seeded at 332 from the two-view printed-face corner fit (baseline/face_corners.npz), tracked forward to 340 and backward to 329; the old silhouette_v5-seeded file stays as the rejected candidate
+  output: results/pose_benchmark/run11_final_tracking.mp4  # + run11_final_tracking.json (frame count check, per-event drawn / missing fit frames)
+  primary: [throw04, throw09]
+  diagnostic: [throw07, throw08, throw10]   # throw08: DIAGNOSTIC after the retry (not promoted to primary automatically; root review pending)
+  slowdown: 3                 # playback = capture rate / slowdown
 objects:
   butter_box:
     shape: box
@@ -20,6 +28,16 @@ objects:
     dimension_source: assets/a4_assets/objects/red_cube/v2/meta.json
     symmetry: cube24
     symmetry_note: "Cube: 24 proper symmetries. Yaw (and any 90 deg face swap) is unobservable from silhouettes or an untextured mesh; a reported orientation is one of 24 equivalent representatives. A 90 deg change between frames is ambiguous: real rotation or another equivalent branch, indistinguishable at about 15 Hz. Raw and symmetry-reduced steps are both reported; do not derive angular velocity from the reduced steps alone."
+  white_dustpan:
+    shape: mesh
+    mesh: assets/a4_assets/objects/white_dustpan_stills/v2/links/base/mesh/dustpan_watertight.ply   # measured asset (13-still visual hull, 4 mm shell); prepare writes a 30k-triangle open3d decimation
+    decimate_triangles: 30000
+    dimensions_m: [0.2340, 0.2120, 0.0369]   # axis-aligned extent of the asset mesh in its own frame (meta.json extent_m, decimated copy within 2 mm)
+    dimension_source: assets/a4_assets/objects/white_dustpan_stills/v2/meta.json (v2 watertight mesh; mass 0.13 kg is a placeholder, not used)
+    origin: "asset frame: z = 0 at the support plane under the tray, x/y/yaw registered to white_dustpan_deep@v1; NOT a centre origin. The inner floor top is sloped 1-4 mm above z = 0 (back to front); the 8 mm front ridge and the side/back walls bound the usable floor."
+    axes: "asset frame: open front towards +x+y, handle towards -x-y, z up"
+    symmetry: none
+    symmetry_note: "Asymmetric dustpan: full SO(3) is observable in principle; white plastic on a grey table, so M3T runs region-only (no texture) and silhouette consistency is weak where the tray overlaps the robot or the table edge."
   tape_roll:
     shape: annulus
     # Provisional, conditional on the old two-view rest-silhouette fit of run10 (fitted as a SOLID cylinder: outer radius 0.04103897598, height 0.04774208616).
@@ -185,6 +203,14 @@ clips:
         path: results/all_runs/refinement/full/run11/observations.npz
         export_masks: true
     review_provenance: "Root visual review of top/side overlay contact sheets, 2026-11-09. Context-frame corner RMS values are conditional on past initializer annotations, not independent truth, and are not used to tune 3D noise."
+    image_initializations:   # two-view printed-face corner fits (prepare computes the pose; corners are 2D image evidence, never 6-D truth)
+      - name: face_corners
+        dimensions_m: [0.09623377402917657, 0.047341078981755824, 0.026]
+        max_corner_px: 3.0
+        source: "throw08 retry 2026-11-10: printed-face corners located with support.tracking.FaceTracker (SIFT+ECC) from the prior reference templates; top from the throw_08 frame-340 template, side from the throw_09/throw_10 templates (frames 375/410) with the top-only IPPE projection as search guess, mean of the two side detections; two-view 6-DOF refinement in prepare. Corner order = same physical texture corner in both views, counter-clockwise on the -z printed face. Frames 330/331 (motion blur) gave no reliable side match and are NOT seeded; the old frame-329 silhouette_v5 init stays in backends/m3t_event_throw08_silhouette_v5_top_side.npz as the rejected candidate."
+        corner_poses:
+          - {top_frame: 332, side_frame: 332, top_corners: [[185.55, 192.72], [106.53, 199.67], [104.56, 171.05], [180.61, 164.36]], side_corners: [[337.63, 431.24], [311.97, 463.16], [286.54, 452.68], [313.44, 422.25]], provenance: "top: FaceTracker throw_08 template, 76 inliers, ECC corr 0.996; side: mean of throw_09 (8 inliers, corr 0.94) and throw_10 (10 inliers, corr 0.93) guided matches, spread 1.1 px"}
+          - {top_frame: 333, side_frame: 333, top_corners: [[185.59, 192.74], [106.54, 199.66], [104.63, 171.06], [180.56, 164.38]], side_corners: [[337.48, 431.63], [311.75, 464.01], [286.34, 452.96], [313.45, 423.37]], provenance: "top: FaceTracker throw_08 template, 64 inliers, ECC corr 0.996; side: throw_10 guided match, 10 inliers, corr 0.93 (settled control seed, not used for the event init)"}
     events_review_date: 2026-11-09
     events:   # half-open; fit = [start, fit_end) includes the first settled sample; [fit_end, track_end) = validation context only
       - {name: throw01, start: 33, settled_frame: 38, fit_end: 39, track_end: 42, review: {status: limited_late_initialization, reason: "First init at 37; nearly all moving frames 33-36 missing, only 1 pre-settle sample; settled corner discrepancy 8.05 px. Not a primary SysID event."}}
@@ -195,7 +221,7 @@ clips:
       - {name: throw05, start: 207, settled_frame: 212, fit_end: 213, track_end: 218, review: {status: excluded_no_moving_poses, reason: "Init 212 at the settled frame; no moving pose; excluded from the physical fit for now."}}
       - {name: throw06, start: 257, settled_frame: 260, fit_end: 261, track_end: 265, review: {status: excluded_no_stereo_reference, reason: "Object outside the side-camera field of view after release; no usable stereo initialisation."}}
       - {name: throw07, start: 284, settled_frame: 289, fit_end: 290, track_end: 297, review: {status: candidate_with_occlusion, reason: "Init 286, moving poses 286-288, 284-285 missing; reference 295 RMS 2.96 px; hand partly occludes the side view. Candidate with caution."}}
-      - {name: throw08, start: 329, settled_frame: 332, fit_end: 333, track_end: 341, review: {status: rejected_pose_mismatch, reason: "Init 329 from the silhouette source; reference 340 RMS 20.91 px; two-view orientation mismatch visible. Finite poses did not validate; excluded."}}
+      - {name: throw08, start: 329, settled_frame: 332, fit_end: 333, track_end: 341, review: {status: diagnostic_retry_pending_root_review, reason: "Retry 2026-11-10 (not root-reviewed): the old frame-329 silhouette_v5 seed was a flipped pose (printed face reported as +z; reference 340 RMS 20.91 px, kept as backends/m3t_event_throw08_silhouette_v5_top_side.npz, rejected). New seed = two-view printed-face corner fit at the first settled frame 332 (FaceTracker corners, rms 1.55/1.12 px), M3T region+texture top+side forward 333-340 and BACKWARD 331-329 (reverse time order, not causal). Overlays at 330-333 match the box in both views (agent check, not root); 329 is mid-flight with motion blur and the backward pose there is unverified (73 mm step to 330), so the diagnostic fit interval starts at 330: rows 330, 331, 332 (3). Reference 340 joint RMS 7.01 px (top 3.63, side 9.23) conditional on the old 340 annotation whose side corners are suspect (hand entering the side view at 336-340, corner 3 differs by 14 px from the texture match); the side pose drifts slightly under that hand at 336-340 (context frames only). Not a primary event."}}
       - {name: throw09, start: 365, settled_frame: 369, fit_end: 370, track_end: 376, review: {status: candidate_short_motion, reason: "Init 365; all 4 moving poses 365-368 plus settle 369; reference 375 RMS 2.71 px; top/side visually consistent. Best coverage, still a short tail."}}
       - {name: throw10, start: 402, settled_frame: 407, fit_end: 408, track_end: 411, review: {status: limited_late_initialization, reason: "Init 405; moving poses 405-406 plus settle 407; 402-404 missing; reference 410 RMS 2.97 px. Visible tail candidate only."}}
     # Settled image references per throw, copied verbatim from configs/table_releases.yaml reference_corners at reference_frame. Only throws whose
@@ -300,6 +326,28 @@ clips:
     review_provenance: "Root visual review 2026-11-09 of raw and overlay frames sampled first / evenly spaced / hardest top+side (~15) / final; not every frame hand-annotated. Static data alone does not identify friction."
     tracking_review: {status: candidate_tracking_with_tilt_caution, reason: "Generally follows the tray and box; stronger side mismatch when near the tray edge 483-508. Intervals are approximate review guides, not per-frame acceptance.",
       intervals: [{name: early, start: 0, end: 460, status: candidate_image_consistent, reason: "sampled two-view frames consistent; approximate guide"}, {name: edge, start: 460, end: 530, status: caution_tilt_side_mismatch, reason: "side mismatch near the tray edge 483-508"}, {name: late, start: 530, end: 807, status: candidate_with_blur, reason: "blur e.g. 560; track still follows"}]}
+  - name: run4_tray_full
+    run: run4
+    object: white_dustpan
+    support: robot_held_tray
+    start: 0
+    end: 807
+    note: >-
+      Tray (dustpan) 6-D track for the run4 moving-plane support model, estimated SEPARATELY from the butter box (run4_box_full) and never using the
+      box as a tray feature. Seeded once at the rest frame 0 by a two-view silhouette fit of the asset mesh (SAM2 masks, box region ignored),
+      region-only M3T top+side, no re-initialisation. The robot grasps the handle around frame 284, lifts from ~295, moves until ~720 and releases
+      at ~751 (gripper flag / EE height); the gripper partly occludes the handle while held.
+    baselines: []
+    image_initializations:
+      - name: tray_rest_silhouette
+        dimensions_m: [0.2340, 0.2120, 0.0369]
+        source: "6-DOF two-view silhouette fit (Powell over yaw/xy/height/tilt) of the 30k-triangle asset mesh to SAM2 box-prompt masks at the rest frame 0, 2026-11-10; the run11 table plane only seeded the search; the butter box region (its M3T pose at frame 0) is ignored in the IoU; image fit, not physics state and not independent accuracy"
+        poses:
+          - {top_frame: 0, rois: [[185, 120, 345, 300], [300, 365, 475, 475]], silhouette_iou: [0.7406, 0.9058], tilt_from_run11_table_normal_deg: 2.66, height_offset_from_run11_table_plane_m: -0.0011,
+             top_from_object: [[-0.2761149737, 0.9433811406, 0.1838274865, -0.089872418], [0.7626640468, 0.3314496205, -0.5554139904, -0.0101229362], [-0.5848966344, -0.0131595046, -0.8110010817, 0.8368795657], [0.0, 0.0, 0.0, 1.0]]}
+    review_provenance: "No root review yet (2026-11-10): intervals below come from the robot gripper flag and EE height, not from an image review."
+    tracking_review: {status: pending_review_tray_track, reason: "Tray track for the moving-plane support model; eligibility of box observations is decided in video_sysid (support tray mode) from this track, the box track and the mesh floor/wall geometry.",
+      intervals: [{name: rest_and_grasp, start: 0, end: 295, status: tray_on_table, reason: "tray resting on the table, hand approaches and closes (~284); not a moving-plane interval"}, {name: held, start: 295, end: 720, status: tray_held_candidate, reason: "tray lifted and moved by the robot; candidate interval, subject to wall/clip checks"}, {name: set_down, start: 720, end: 807, status: tray_on_table, reason: "tray lowered onto the table and released (~751)"}]}
   - name: run5_box_full
     run: run5
     object: butter_box

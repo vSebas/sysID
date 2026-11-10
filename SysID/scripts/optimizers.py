@@ -7,7 +7,8 @@ class _EvaluationLimit(Exception):
     pass
 
 def _refine_cem(residual, initial, bounds, options, evaluate_batch):
-    """CEM followed by local least squares, sharing one physical-evaluation budget."""
+    """CEM followed by local least squares, sharing one physical-evaluation budget. With evaluate_batch the finite-difference
+    Jacobian probes of the least_squares refinement are evaluated as one ordered, deduplicated batch (same candidates and result as serial)."""
     method = options["optimizer"]
     budget = options.get("max_evaluations", 100)
     local_budget = options.get("refinement", {}).get("max_evaluations", 500)
@@ -20,15 +21,18 @@ def _refine_cem(residual, initial, bounds, options, evaluate_batch):
     if budget-local_budget < options.get("cem", {}).get("population_size", 64):
         raise ValueError("The CEM stage must have at least one population of evaluations.")
 
+    def store(key, errors):
+        errors = np.asarray(errors, dtype=float).ravel()
+        if not errors.size or not np.isfinite(errors).all():
+            raise ValueError("The objective must return finite, nonempty residuals.")
+        evaluated[key] = errors.copy()
+
     def evaluate(values):
         key = tuple(np.asarray(values, dtype=float))
         if key not in evaluated:
             if len(evaluated) >= limit:
                 raise _EvaluationLimit
-            errors = np.asarray(residual(np.array(key)), dtype=float).ravel()
-            if not errors.size or not np.isfinite(errors).all():
-                raise ValueError("The objective must return finite, nonempty residuals.")
-            evaluated[key] = errors.copy()
+            store(key, residual(np.array(key)))
         return evaluated[key]
 
     def batch(candidates):
@@ -36,8 +40,19 @@ def _refine_cem(residual, initial, bounds, options, evaluate_batch):
         if len(errors) != len(candidates):
             raise ValueError("Batch evaluator returned the wrong number of residuals.")
         for values, error in zip(candidates, errors):
-            evaluated[tuple(values)] = np.asarray(error, dtype=float).ravel().copy()
+            store(tuple(np.asarray(values, dtype=float)), error)
         return errors
+
+    def evaluate_many(points):
+        """Ordered batch through the shared cache: deduplicate, dispatch only the first `limit - cached` new keys (the same
+        candidates the serial loop would reach before its limit), cache them, then raise if any point was left unevaluated."""
+        keys = [tuple(np.asarray(values, dtype=float)) for values in points]
+        missing = list(dict.fromkeys(key for key in keys if key not in evaluated))
+        dispatch = missing[:max(0, limit - len(evaluated))]
+        if dispatch:
+            batch([np.array(key) for key in dispatch])
+        if len(missing) > len(dispatch):
+            raise _EvaluationLimit
 
     global_options = dict(options, optimizer="cem", max_evaluations=budget-local_budget)
     global_result = optimize(evaluate, initial, bounds, global_options,
@@ -48,8 +63,11 @@ def _refine_cem(residual, initial, bounds, options, evaluate_batch):
     settings = options.get("dfols" if method == "cem_dfols" else "least_squares", {})
     message, success = "Local evaluation budget reached.", False
 
+    def physical(values):
+        return lower + np.asarray(values, dtype=float) * width
+
     def normalized(values):
-        return evaluate(lower + np.asarray(values) * width)
+        return evaluate(physical(values))
 
     try:
         if method == "cem_dfols":
@@ -64,13 +82,16 @@ def _refine_cem(residual, initial, bounds, options, evaluate_batch):
             if not 0 < step < .5:
                 raise ValueError("least_squares.absolute_step must be between 0 and 0.5.")
             def jacobian(values):
-                columns = []
+                probes = []
                 for i in range(len(values)):
                     left, right = values.copy(), values.copy()
                     left[i] = values[i]-step if values[i] >= step else values[i]
                     right[i] = values[i]+step if values[i] <= 1-step else values[i]
-                    columns.append((normalized(right)-normalized(left))/(right[i]-left[i]))
-                return np.column_stack(columns)
+                    probes.append((right, left))
+                if evaluate_batch is not None:
+                    # Probe order right_i, left_i matches the serial loop, so the budget cut-off selects the same candidates.
+                    evaluate_many([physical(p) for pair in probes for p in pair])
+                return np.column_stack([(normalized(right)-normalized(left))/(right[i]-left[i]) for i, (right, left) in enumerate(probes)])
             local = least_squares(normalized, start, bounds=(0., 1.), jac=jacobian,
                                   max_nfev=local_budget+1)
             message, success = local.message, local.success

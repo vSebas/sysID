@@ -5,7 +5,7 @@ import cv2,numpy as np,torch
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
-ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
+ROOT=Path(__file__).resolve().parents[2]   # Perception/ (this file lives in Perception/scripts/support/)
 
 class FaceTracker:
     def __init__(self,image,corners,size=(320,160)):

@@ -60,13 +60,83 @@ integration_candidates:                # mode `prepare`: stage candidate traject
     clip: run11_events_30_439
     calibration: ../results/table_releases/run11_all_throws/observations.npz   # static table origin/basis (top camera), conditional box dimensions, legacy throw indices, face->centre shift
     backend: "m3t_event_{event}_textured_face_top_side.npz"
-    events: {throw04: primary, throw07: secondary_partial_side_hand_occlusion, throw09: primary, throw10: limited_tail}   # root review roles; only primary events are in `throws`
+    backend_overrides: {throw08: m3t_event_throw08_face_corners_top_side.npz}   # throw08 retry (2026-11-10): corner-fit seed at 332, forward + backward M3T; see pose_benchmark.yaml
+    events: {throw04: primary, throw07: secondary_partial_side_hand_occlusion, throw08: diagnostic_retry_pending_root_review, throw09: primary, throw10: limited_tail}   # root review roles; only primary events are in `throws`
   tray_runs: {run1: run1_box_full, run2: run2_box_full, run3: run3_box_full, run4: run4_box_full}   # full M3T tracks, top-camera frame (no static table plane)
   cube_table: {clip: run9_events_380_846, backend: "m3t_event_{event}_cube_fixed24_top_side.npz", events: [cube01, cube04, cube09]}
   tape_table: {clip: run10_tape_full, backend: m3t_top_side.npz}
   robot_lift_run: run5                 # manifest only: mass source; the visual pose after the grasp is not accepted
-optimizer:
+support_models:                        # mode `tray:<name>`: stage moving-tray observations (tray 6-D track, robot rigid relation, eligibility, informative intervals; no fit); `fit:<name>` merges the `fit` profile over the top-level keys
+  run4_tray:
+    output: ../results/video_sysid/run4_tray
+    run: run4
+    trajectory: ../data/collection216/run4/trajectory.hdf5   # robot state at ~15 Hz; robot clock mapped to the host clock through robot_read_time, EE pose interpolated at the camera capture times
+    box_clip: run4_box_full                # box: full-video M3T (results/pose_benchmark/run4_box_full/backends/m3t_top_side.npz), top-camera frame, candidate_tracking_with_tilt_caution
+    tray_clip: run4_tray_full              # tray: region-only M3T of the dustpan asset mesh, seeded at the rest frame 0 (image-based; never uses the box)
+    floor: {cell: 0.002, floor_max: 0.006, margin: 0.004}   # asset height map: floor cells below 6 mm inside the footprint, eroded by 4 mm for the wall-free test
+    tray_source: robot_rigid               # robot_rigid = EE trajectory through the fitted camera-from-base correction and tray-from-hand relation (validated against the image track below); m3t = the image track itself
+    relation_fit: {frames: [340, 720], holdout_stride: 2, weights: [0.005, 0.02]}   # frames used to fit the two transforms (every 2nd frame held out for the residual report); recorded extrinsics are only the starting point
+    held_window: [330, 720]                # tray lifted from ~295, but it settles in the grasp until ~330 (relation residual 14 deg at 300-330); set down from ~720, released ~751
+    smoothing: {window: 9, order: 3}       # Savitzky-Golay over the 15 Hz samples before the splines that give v0, a0, omega, alpha
+    sliding_speed_m_s: 0.02                # relative box speed (smoothed) above which a row counts as sliding; stick-only intervals bound friction from below only
+    bottom_clearance_m: 0.006              # |lowest box vertex - local floor| above this = not resting (bounce / tilt / tracking error) -> ineligible
+    min_interval_rows: 6
+    max_interval_s: 2.0                    # eligible runs are chunked to at most this duration (short initial-state fits)
+    gravity: robot_base_z                  # gravity direction in the camera frame: robot base vertical through the fitted extrinsic; run11 table normal and tray rest normal reported for comparison
+    validation_frames: [350, 450, 550, 650]   # held-out frames for the projection overlays (both views)
+    video_slowdown: 2
+    fit:                                   # profile for `fit:run4_tray` / `compare` groups: moving-plane rollout, same whitened position/SO(3) objective, world = top camera frame
+      observations: ../results/video_sysid/run4_tray/observations.npz
+      output: ../results/video_sysid/run4_tray/fit
+      support: {kind: moving_plane, smoothing: {window: 9, order: 3}, tray_sample_pad_s: 0.6}
+      min_rows_per_throw: 6
+      throws:                              # index = interval_index in observations.npz (re-staged 2026-11-10 with the 8-corner wall test); ONE case until parent review: the strongest wall-free sliding interval
+        slide_1: {index: 0, frames: [357, 382], role: moving_tray_sliding}   # 25 rows, 8 above the sliding threshold, 23 mm relative travel, tray tilt up to 15 deg; 'informative' is a relative-motion flag, not identifiability
+        # slide_2: {index: 1, frames: [576, 606], role: moving_tray_sliding}   # staged candidate (30 rows, 10 sliding, 29 mm): enable only after parent review; the former fast 530-540 interval failed the whole-box wall test
+      cases_note: "interval 2 (640-670, one row at the threshold) and the stick-only intervals 3-4 stay staged with fit_eligible false; nothing is pooled before parent review"
+comparisons:                           # extra named comparison groups (`compare:<name>`): same structure as `comparison`, separate output; the master comparison above is never rewritten by them
+  run4_tray:                           # moving tray, one case (slide_1 above through the fit profile), all four optimizers, same budget / seed / shared objective and residual pool as everywhere else
+    fit_profile: run4_tray
+    output: ../results/video_sysid/run4_tray/comparison
+    max_evaluations: 2000
+    seed: 0
+    methods: [eki, cem, differential_evolution, cem_least_squares]
+    cases:
+      slide_1: {throws: [slide_1]}
+  run11_throw08_retry:                 # throw08 retry (corner-fit seed at 332, backward-tracked moving rows); DIAGNOSTIC: fit alone with all four optimizers, same budget and seed as the master comparison
+    output: ../results/video_sysid/run11_throw08_retry
+    max_evaluations: 2000
+    seed: 0
+    methods: [eki, cem, differential_evolution, cem_least_squares]
+    cases:
+      throw_08: {throws: [throw_08]}
+    diagnostic_throws:
+      throw_08: {index: 7, frames: [330, 333], role: diagnostic_retry_pending_root_review, min_rows: 3}   # rows 330-332 (3): 329 is the blurred mid-flight backward-tracked row, excluded; fit_end 333
+optimizer:                             # mode `fit`: `optimizer` selects a recipe from `methods` below (eki, cem, differential_evolution or cem_least_squares); every key here overrides the recipe (sub-dicts merge one level deep)
   optimizer: eki
-  max_evaluations: 1200                # total rollouts across the ensemble (iterations = max_evaluations / ensemble_size)
+  max_evaluations: 2000                # total residual evaluations (EKI: rollouts across the ensemble, iterations = max_evaluations / ensemble_size); same budget as `comparison`
   seed: 0
-  eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}   # adaptive EKI/DMC from optimizer_extensions, not fixed-step; ensemble must exceed 1 + 12 * throws
+parallel:                              # residual evaluation for fit/compare: spawned workers, ordered candidate batches, SIMPLE stepping unchanged
+  workers: auto                        # auto = usable CPUs (affinity) - reserve_cpus, at least 1; or an integer (1 = native in-process evaluation)
+  reserve_cpus: 2
+methods:                               # frozen optimizer recipes, selectable in `fit` (optimizer.optimizer) and all run by `compare` (budget and seed from `comparison`).
+                                       # Inherited from the SYNTHETIC cube SysID selection (SysID/scripts/experiments/tuned_comparison.yaml: cem broad, differential_evolution broad,
+                                       # cem_least_squares broad_refinement, eki adaptive); nothing here was tuned on the real run11 video. strict_budget stops every method at max_evaluations.
+  eki: {strict_budget: true, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}   # adaptive (DMC) step from optimizer_extensions; `step` is the ignored fixed-step fallback; ensemble must exceed 1 + 12 * throws
+  cem: {strict_budget: true, cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}}
+  differential_evolution: {strict_budget: true, differential_evolution: {population_size: 64, initial_std: 0.12, global_indices: [0]}}
+  cem_least_squares: {strict_budget: true, cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}, refinement: {max_evaluations: 1000}, least_squares: {absolute_step: 0.01}}   # CEM for max_evaluations - 1000, then bounded TRF (1000) with batched finite-difference probes
+comparison:                            # mode `compare`: methods x cases, sequential (one worker pool at a time), identical observations, same budget and seed everywhere
+  output: ../results/video_sysid/parallel_comparison   # <output>/<case>/<method>/{config.yaml,summary.json,fit.npz,throw_XX_fit.{npz,png}} + comparison.{json,csv,png}
+  max_evaluations: 2000
+  seed: 0
+  methods: [eki, cem, differential_evolution, cem_least_squares]
+  cases:                               # joint = the primary fit; single-throw cases fit friction + one initial state only
+    joint: {throws: [throw_04, throw_09]}
+    throw_04: {throws: [throw_04]}
+    throw_07: {throws: [throw_07]}
+    throw_09: {throws: [throw_09]}
+    throw_10: {throws: [throw_10]}
+  diagnostic_throws:                   # secondary run11 events, DIAGNOSTIC ONLY: loaded with these intervals, overriding the staged fit_eligible flag locally (NPZ and primary `throws` unchanged)
+    throw_07: {index: 6, frames: [284, 290], role: secondary_partial_side_hand_occlusion}   # valid rows 286-289 (4)
+    throw_10: {index: 9, frames: [402, 408], role: limited_tail, min_rows: 3}               # valid rows 405-407 (3): late init, sparse tail

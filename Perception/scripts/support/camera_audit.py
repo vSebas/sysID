@@ -13,10 +13,10 @@ from pathlib import Path
 import cv2,h5py,numpy as np,yaml
 from scipy.optimize import least_squares,linear_sum_assignment
 from scipy.spatial.transform import Rotation
-from calibration import load_cameras,capture_times,epipolar
-from tracking import FaceTracker
+from support.calibration import load_cameras,capture_times,epipolar
+from support.tracking import FaceTracker
 
-ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
+ROOT=Path(__file__).resolve().parents[2]   # Perception/ (this file lives in Perception/scripts/support/)
 RUNS=[f"run{i}" for i in range(1,12)]
 CAMERAS=("top","side")
 # Frames whose resting poses entered the refined stereo fit or its reference geometry; not independent evidence.

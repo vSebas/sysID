@@ -3,6 +3,7 @@
 Usage (from Perception/):
   .venv/bin/python scripts/pose_benchmark.py prepare  [--config configs/pose_benchmark.yaml] [--clips name,name]
   .venv/bin/python scripts/pose_benchmark.py evaluate [--config configs/pose_benchmark.yaml] [--clips name,name] [--also-baselines]
+  .venv/bin/python scripts/pose_benchmark.py review   [--config configs/pose_benchmark.yaml] [--output path.mp4]   # one final run11 overlay (review_video section)
 
 prepare writes, per clip, results/pose_benchmark/<clip>/: frames/{top,side}/<frame>.png (distinct captures only), cameras.json
 (stream intrinsics, side_from_top from the active calibration), timestamps.npz (actual hardware capture times in seconds),
@@ -23,7 +24,7 @@ import argparse,itertools,json,time
 from pathlib import Path
 import cv2,numpy as np,yaml
 from scipy.spatial.transform import Rotation
-from calibration import capture_times,load_cameras
+from support.calibration import capture_times,load_cameras
 
 ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
 CAMERAS=("top","side");W,H=640,480
@@ -98,14 +99,49 @@ def annulus_points(ro,ri,h,n=36):
 
 def shape_points(info):
     """Points used for projection / convex-hull overlap / overlays. Box: 8 corners. Annulus: 4 edge loops (the convex hull is the OUTER
-    silhouette; the hole is never certified by the overlap metric)."""
+    silhouette; the hole is never certified by the overlap metric). Mesh: the outline loops stored by prepare (footprint and rim rings)."""
     if info.get("shape")=="annulus":a=info["annulus"];return annulus_points(float(a["outer_radius"]),float(a["inner_radius"]),float(a["height"]))
+    if info.get("shape")=="mesh":return np.array(info["outline_points"],float)
     return box_vertices(info["dimensions_m"])
 
-def shape_edges(vertices):
-    """Wireframe edges for a point set from shape_points: box corners -> EDGES, annulus -> four closed loops."""
-    if len(vertices)==8:return EDGES
-    n=len(vertices)//4;return [(r*n+i,r*n+(i+1)%n) for r in range(4) for i in range(n)]
+def shape_edges(info,vertices=None):
+    """Wireframe edges for shape_points(info): box corners -> EDGES, annulus -> four closed loops, mesh -> the stored closed outline loops."""
+    if info.get("shape")=="mesh":
+        out=[];k=0
+        for n in info["loop_sizes"]:out+=[(k+i,k+(i+1)%n) for i in range(n)];k+=n
+        return out
+    if info.get("shape")!="annulus":return EDGES
+    n=36;return [(r*n+i,r*n+(i+1)%n) for r in range(4) for i in range(n)]
+
+def mesh_outline(path,cell=0.002,rim_min=0.015):
+    """Closed outline rings of a mesh for overlays: the xy footprint contour (z = 0) and the rim contour (cells whose max z exceeds rim_min, at
+    their max z). Occupancy raster in the mesh's own frame; a drawing aid only, never used for any fit."""
+    import open3d as o3d
+    m=o3d.io.read_triangle_mesh(str(path));v=np.asarray(m.vertices);lo=v[:,:2].min(0)-cell;n=np.ceil((v[:,:2].max(0)-lo)/cell).astype(int)+2
+    hm=np.zeros((n[1],n[0]));ij=((v[:,:2]-lo)/cell).astype(int);np.maximum.at(hm,(ij[:,1],ij[:,0]),v[:,2]);occ=np.zeros_like(hm,bool);occ[ij[:,1],ij[:,0]]=True
+    occ=cv2.morphologyEx(occ.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    loops=[]
+    for mask,z in ((occ,None),((hm>rim_min).astype(np.uint8),"max")):
+        cs,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+        if not cs:continue
+        c=max(cs,key=cv2.contourArea)[:,0,:];pts=np.c_[lo[0]+c[:,0]*cell,lo[1]+c[:,1]*cell,np.zeros(len(c)) if z is None else hm[c[:,1],c[:,0]]];loops.append(pts)
+    return np.concatenate(loops),[len(l) for l in loops]
+
+def face_corner_pose(ct,cs,K,T,dims):
+    """Box pose from the four corners of the printed L x W face (object z = -h/2) seen in top and side: IPPE on the top view, then a 6-DOF
+    least-squares refinement on both views. Corner order is the same physical texture corner in both views, counter-clockwise on the face as
+    (-L/2,-W/2),(L/2,-W/2),(L/2,W/2),(-L/2,W/2); the mirrored order is a reflection and fails the fit. Returns pose and per-view corner RMS /
+    max error: a 2D image fit conditional on the recorded cameras and box size, not ground truth."""
+    from scipy.optimize import least_squares
+    l,w,h=dims;face=np.array([[-l/2,-w/2,-h/2],[l/2,-w/2,-h/2],[l/2,w/2,-h/2],[-l/2,w/2,-h/2]]);ct=np.asarray(ct,float);cs=np.asarray(cs,float)
+    ok,rs,ts,_=cv2.solvePnPGeneric(face,ct,K[0],None,flags=cv2.SOLVEPNP_IPPE)
+    if not ok:return None
+    P0=np.eye(4);P0[:3,:3]=cv2.Rodrigues(rs[0])[0];P0[:3,3]=ts[0].ravel()
+    def unpack(x):P=np.eye(4);P[:3,:3]=Rotation.from_rotvec(x[:3]).as_matrix()@P0[:3,:3];P[:3,3]=P0[:3,3]+x[3:];return P
+    def res(x):P=unpack(x);return np.concatenate([(project(face,P,K[0])[0]-ct).ravel(),(project(face,T@P,K[1])[0]-cs).ravel()])
+    fit=least_squares(res,np.zeros(6),method="lm");P=unpack(fit.x);e=np.linalg.norm(res(fit.x).reshape(-1,2),axis=1);v=box_vertices(dims)
+    return P,dict(rms_top_px=float(np.sqrt((e[:4]**2).mean())),rms_side_px=float(np.sqrt((e[4:]**2).mean())),max_corner_px=float(e.max()),per_corner_px=e.round(2).tolist(),
+        ippe_top_only_rms_px=float(np.sqrt(((project(face,P0,K[0])[0]-ct)**2).sum(1).mean())),positive_depth=bool(project(v,P,K[0])[1].min()>0 and project(v,T@P,K[1])[1].min()>0))
 
 def write_annulus_obj(path,ro,ri,h,name,note,n=48):
     """Annular cylinder mesh in metres, origin at the centre, roll axis z, outward normals, counter-clockwise faces seen from outside."""
@@ -177,11 +213,18 @@ def prepare_clip(cfg,clip):
     (out/"cameras.json").write_text(json.dumps(dict(intrinsics_model=cfg["intrinsics"],image_size=[W,H],K_top=K[0].tolist(),K_side=K[1].tolist(),distortion="none recorded",
         side_from_top=T.tolist(),pose_convention="poses are top_from_object (4x4, metres); side view uses side_from_top @ pose",
         **scale,note="relative pose and scale are the recorded/accepted calibration, conditional on the metadata baseline, not independently validated"),indent=1))
-    dims=[float(x) for x in obj["dimensions_m"]];mesh=out/"mesh"/f"{clip['object']}.obj"
+    dims=[float(x) for x in obj["dimensions_m"]];mesh=out/"mesh"/f"{clip['object']}.obj";mesh_info={}
     if obj["shape"]=="annulus":an=obj["annulus"];write_annulus_obj(mesh,float(an["outer_radius"]),float(an["inner_radius"]),float(an["height"]),clip["object"],obj.get("dimension_source",""))
+    elif obj["shape"]=="mesh":   # measured asset mesh in its own frame (origin NOT the centre); decimated copy for the tracker, outline rings for overlays
+        import open3d as o3d
+        src=ROOT/obj["mesh"];m=o3d.io.read_triangle_mesh(str(src));faces_in=len(m.triangles)
+        if obj.get("decimate_triangles") and faces_in>int(obj["decimate_triangles"]):m=m.simplify_quadric_decimation(target_number_of_triangles=int(obj["decimate_triangles"]))
+        m.compute_vertex_normals();o3d.io.write_triangle_mesh(str(mesh),m,write_vertex_normals=True);ext=(m.get_max_bound()-m.get_min_bound()).tolist()
+        if not np.allclose(ext,dims,atol=2e-3):raise ValueError(f"{name}: mesh extent {ext} differs from configured dimensions_m {dims}")
+        pts,sizes=mesh_outline(mesh);mesh_info=dict(mesh_source=str(obj["mesh"]),faces_source=faces_in,faces=len(m.triangles),bounds_m=[m.get_min_bound().tolist(),m.get_max_bound().tolist()],outline_points=pts.tolist(),loop_sizes=sizes,origin=obj.get("origin","asset frame"))
     else:write_box_obj(mesh,dims,clip["object"],obj.get("dimension_source",""))
-    (out/"mesh"/f"{clip['object']}.json").write_text(json.dumps(dict(object=clip["object"],shape=obj["shape"],annulus=obj.get("annulus"),dimensions_m=dims,units="m",origin="primitive centre",
-        axes="x along dimensions_m[0], y along [1], z along [2]; the run11 textured face is the -z face",dimension_source=obj.get("dimension_source"),symmetry=obj["symmetry"],symmetry_note=obj.get("symmetry_note")),indent=1))
+    (out/"mesh"/f"{clip['object']}.json").write_text(json.dumps(dict(object=clip["object"],shape=obj["shape"],annulus=obj.get("annulus"),dimensions_m=dims,units="m",origin=mesh_info.pop("origin","primitive centre"),
+        axes="x along dimensions_m[0], y along [1], z along [2]; the run11 textured face is the -z face" if obj["shape"]!="mesh" else obj.get("axes"),dimension_source=obj.get("dimension_source"),symmetry=obj["symmetry"],symmetry_note=obj.get("symmetry_note"),**mesh_info),indent=1))
     # Baseline subsets, masks and the single image-derived initial pose.
     reports=[];init=None;masks_written=False;lookup={int(f):k for k,f in enumerate(tids)}
     for spec in clip.get("baselines",[]):
@@ -223,23 +266,37 @@ def prepare_clip(cfg,clip):
         from pose_backends import _proper
         sd=[float(x) for x in spec["dimensions_m"]]
         if not np.allclose(sorted(sd),sorted(dims),atol=1e-6):raise ValueError(f"{name} image_initializations {spec['name']}: dimensions_m {sd} differ from the clip mesh {dims}")
-        fr=[int(p["top_frame"]) for p in spec["poses"]]
+        poses=list(spec.get("poses",[]));corner_reports=[]
+        for cp in spec.get("corner_poses",[]):   # four printed-face corners in top and side (prior annotation / FaceTracker output) -> two-view pose; rejected seeds are kept as invalid rows
+            f=int(cp["top_frame"]);ci=lookup.get(f);s=int(sids[nearest[ci]]) if ci is not None else None;fit=face_corner_pose(cp["top_corners"],cp["side_corners"],K,T,dims) if obj["shape"]=="box" and ci is not None else None
+            rep=dict(top_frame=f,side_frame=int(cp["side_frame"]),nearest_side_frame=s,side_minus_top_offset_ms=None if ci is None else float(1000*offset[ci]),provenance=cp.get("provenance"))
+            mx=float(spec.get("max_corner_px",3.));why=[]
+            if fit is None:why.append("not a box clip or top frame not a distinct capture in the clip")
+            else:
+                P,q=fit;rep.update(q)
+                if s!=int(cp["side_frame"]):why.append(f"annotated side frame {cp['side_frame']} is not the nearest side capture {s}")
+                if not q["positive_depth"]:why.append("vertices behind a camera")
+                if q["max_corner_px"]>mx:why.append(f"max corner error {q['max_corner_px']:.2f} px > {mx}")
+            rep["valid"]=not why;rep["rejected_reason"]=why or None;corner_reports.append(rep)
+            poses.append(dict(top_frame=f,top_from_object=P.tolist() if not why else np.full((4,4),np.nan).tolist(),valid=not why,corner_fit=rep))
+            print(f"  corner pose {spec['name']} frame {f}: "+("valid, rms top %.2f side %.2f px"%(rep["rms_top_px"],rep["rms_side_px"]) if not why else "REJECTED: "+"; ".join(why)))
+        fr=[int(p["top_frame"]) for p in poses]
         if len(set(fr))!=len(fr):raise ValueError(f"{name} image_initializations {spec['name']}: duplicate top_frame {fr}")
         bad=[f for f in fr if f not in lookup]
         if bad:raise ValueError(f"{name} image_initializations {spec['name']}: frames {bad} are not distinct top captures inside [{clip['start']},{clip['end']})")
-        P=np.array([p["top_from_object"] for p in spec["poses"]],float)
-        notse3=[f for f,T in zip(fr,P) if not _proper(T)]
+        P=np.array([p["top_from_object"] for p in poses],float);ok_=np.array([bool(p.get("valid",True)) for p in poses])
+        notse3=[f for f,T_,v in zip(fr,P,ok_) if v and not _proper(T_)]
         if notse3:raise ValueError(f"{name} image_initializations {spec['name']}: invalid SE(3) at frames {notse3}")
-        np.savez_compressed(out/"baseline"/f"{spec['name']}.npz",frame_indices=np.array(fr),times=np.array([tt[lookup[f]] for f in fr]),poses_cam=P,valid=np.ones(len(fr),bool),runtime_s=np.nan,
+        np.savez_compressed(out/"baseline"/f"{spec['name']}.npz",frame_indices=np.array(fr),times=np.array([tt[lookup[f]] for f in fr]),poses_cam=P,valid=ok_,runtime_s=np.nan,
             stale_geometry=False,dimensions_m=np.array(sd),source=spec["source"],role="image-derived initialization only, not validation reference",
-            rois=json.dumps([p.get("rois") for p in spec["poses"]]),silhouette_iou=json.dumps([p.get("silhouette_iou") for p in spec["poses"]]))
-        reports.append(dict(name=spec["name"],kind="image_initialization",frames=fr,role="image-derived initialization only, not validation reference",source=spec["source"],stale_geometry=False,dimensions_m=sd))
-        print(f"  image initialization {spec['name']}: {len(fr)} seeds validated -> baseline/{spec['name']}.npz")
+            rois=json.dumps([p.get("rois") for p in poses]),silhouette_iou=json.dumps([p.get("silhouette_iou") for p in poses]),corner_fits=json.dumps(corner_reports,default=float))
+        reports.append(dict(name=spec["name"],kind="image_initialization",frames=fr,valid_frames=[f for f,v in zip(fr,ok_) if v],role="image-derived initialization only, not validation reference",source=spec["source"],stale_geometry=False,dimensions_m=sd,corner_fits=corner_reports or None))
+        print(f"  image initialization {spec['name']}: {int(ok_.sum())}/{len(fr)} seeds valid -> baseline/{spec['name']}.npz")
     (out/"init_pose.json").write_text(json.dumps(init,indent=1))
     summary=dict(clip=name,run=run,object=clip["object"],shape=obj["shape"],annulus=obj.get("annulus"),support=clip.get("support"),purpose=clip.get("note"),requested_window=[clip["start"],clip["end"]],
         top_frames=int(len(tids)),top_frame_range=[int(tids[0]),int(tids[-1])],side_frames=int(len(sids)),duration_s=float(tt[-1]-tt[0]),median_dt_s=float(np.median(np.diff(tt))) if len(tt)>1 else None,
         max_side_offset_ms=float(1000*np.max(abs(offset))),dropped_duplicate_top_frames=int(min(clip["end"],n_video)-clip["start"]-len(tids)),
-        mesh=str(mesh.relative_to(ROOT)),dimensions_m=dims,symmetry=obj["symmetry"],baselines=reports,init_pose=init,masks_exported=masks_written,
+        mesh=str(mesh.relative_to(ROOT)),dimensions_m=dims,symmetry=obj["symmetry"],baselines=reports,init_pose=init,masks_exported=masks_written,**{k:mesh_info[k] for k in ("outline_points","loop_sizes","faces") if k in mesh_info},
         backend_npz_convention=dict(keys=list(BACKEND_KEYS),frame_indices="top video frame ids from timestamps.npz top_frame_ids",times="seconds, must equal top_times_s at those frames",
             poses_cam="(N,4,4) top_from_object with the mesh origin (primitive centre)",valid="bool per row",runtime_s="scalar wall time of the backend run"),
         simulation_state_used=False,seconds=time.perf_counter()-started)
@@ -329,7 +386,8 @@ def silhouette_overlap(backend,ok,masks,tids,sids,nearest,K,T,vertices):
         note="overlap with SAM2 silhouettes copied from the silhouette baseline run, computed only where a non-empty reference mask exists; frames with an empty or missing mask are missing reference evidence (e.g. the run11 top dropout), not pose failures, and are left NaN. The IoU is independent of the backend, not of that baseline; a non-empty mask can still be wrong, so overlap is consistency, not accuracy")
     return summary,iou
 
-def overlay(path,frames_dir,tids,sids,nearest,backend,ok,base,K,T,vertices,fps,label,review=None):
+def overlay(path,frames_dir,tids,sids,nearest,backend,ok,base,K,T,info,fps,label,review=None):
+    vertices=shape_points(info)
     """Generic overlay. `review` (clip.tracking_review) only adds the configured interval status as an approximate manual review guide; it is never a confidence."""
     ivs=(review or {}).get("intervals") or []
     writer=cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*"mp4v"),fps,(2*W,H))
@@ -342,11 +400,11 @@ def overlay(path,frames_dir,tids,sids,nearest,backend,ok,base,K,T,vertices,fps,l
             if base is not None and int(f) in brows:
                 xy,z=project(vertices,cam@base["poses_cam"][brows[int(f)]],K[c])
                 if np.all(z>0) and np.max(abs(xy))<1e4:
-                    for u,v in shape_edges(vertices):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),(200,120,0),1)
+                    for u,v in shape_edges(info):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),(200,120,0),1)
             if k is not None and np.isfinite(backend["poses"][k]).all():
                 xy,z=project(vertices,cam@backend["poses"][k],K[c])
                 if np.all(z>0) and np.max(abs(xy))<1e4:
-                    for u,v in shape_edges(vertices):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),(255,0,255) if ok[k] else (0,0,255),1)
+                    for u,v in shape_edges(info):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),(255,0,255) if ok[k] else (0,0,255),1)
             cv2.putText(im,f"{label} {CAMERAS[c]} f{[int(f),s][c]} | {text}",(6,18),0,.45,(0,255,255),1)
             iv=next((x for x in ivs if int(x["start"])<=int(f)<int(x["end"])),None)
             if iv:cv2.putText(im,f"review guide [{iv['name']} {iv['start']}-{iv['end']}]: {iv['status']} (approximate manual review, not confidence; "+("NOT accepted 6-D" if str(iv["status"]).startswith(("rejected","limited")) else "no automatic acceptance")+")",(6,H-10),0,.38,(0,0,255) if str(iv["status"]).startswith(("rejected","limited","caution")) else (0,255,255),1)
@@ -412,7 +470,8 @@ def reference_face(rf,backend,ok,tids,sids,nearest,offset,K,T,dims):
     if best is None:return dict(**base,available=False,faces_facing_both_cameras=facing,reason="no L x W face of the reported pose faces both cameras (the annotated printed face is visible in both), so the pose cannot be matched to the annotation; a back face is never used to hide a wrong depth")
     return dict(**base,available=True,faces_facing_both_cameras=facing,**best,note="only faces whose outward normal points at both camera origins are candidates; 24 permutations, same permutation in both views; the side view uses the same top pose despite the capture offset")
 
-def manual_overlay(path,frames_dir,tids,sids,nearest,offset,backend,ok,mc,iou,extra,K,T,vertices,fps,label):
+def manual_overlay(path,frames_dir,tids,sids,nearest,offset,backend,ok,mc,iou,extra,K,T,info,fps,label):
+    vertices=shape_points(info)
     """Short comparison clip over the manual window: input RGB, checked 2D box (yellow), reported 6-D wireframe coloured by 2D agreement with
     the current view's checked box (green >= min_track, red below, grey = no reference / unverified), status and magenta re-init borders."""
     w0,w1=int(mc["start"]),int(mc["end"]);top={int(k):v for k,v in (mc.get("boxes_top") or {}).items()};side={int(k):v for k,v in (mc.get("boxes_side") or {}).items()};mt=float(mc.get("min_track_box_iou",.5))
@@ -428,7 +487,7 @@ def manual_overlay(path,frames_dir,tids,sids,nearest,offset,backend,ok,mc,iou,ex
             if k is not None and np.isfinite(backend["poses"][k]).all():
                 xy,z=project(vertices,cam@backend["poses"][k],K[c])
                 if np.all(z>0) and np.max(abs(xy))<1e4:
-                    for u,v in shape_edges(vertices):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),colour,1)
+                    for u,v in shape_edges(info):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),colour,1)
             if k is not None and "reinit" in str(st):cv2.rectangle(im,(0,0),(W-1,H-1),(255,0,255),4)
             txt=f"{label} {CAMERAS[c]} f{[f,s][c]} | {st}"+(f" | 2D box IoU {iou[k,c]:.2f}" if measured else " | no checked box: unverified" if not box else "")+(f" | side-top dt {1000*offset[ci]:+.0f} ms" if c==1 else "")
             cv2.putText(im,txt,(6,18),0,.45,(0,255,255),1)
@@ -471,7 +530,7 @@ def evaluate_clip(cfg,clip,also_baselines):
         overlap,iou=silhouette_overlap(backend,ok,masks,tids,sids,nearest,K,T,vertices)
         reference=next((b for b in bases if not b["stale"] and b["name"]!=path.stem),None)
         manual,miou=None,None
-        if not bev:overlay(out/"evaluation"/f"{path.stem}.mp4",out/"frames",tids,sids,nearest,backend,ok,reference,K,T,vertices,fps,path.stem,clip.get("tracking_review"))   # event runs get ONE event-window mp4 below, not a full-clip video
+        if not bev:overlay(out/"evaluation"/f"{path.stem}.mp4",out/"frames",tids,sids,nearest,backend,ok,reference,K,T,info,fps,path.stem,clip.get("tracking_review"))   # event runs get ONE event-window mp4 below, not a full-clip video
         if mc or bev:
             sok=backend["known"]&checks["structural_ok"]&(np.nan_to_num(backend["time_error"],nan=np.inf)<=float(ev.get("time_tol_s",1e-3)))   # independent of backend.valid
             emc=mc
@@ -483,7 +542,7 @@ def evaluate_clip(cfg,clip,also_baselines):
                 fr=bev["fit_range"];infit=(backend["frame_indices"]>=fr[0])&(backend["frame_indices"]<fr[1]);motion=(backend["frame_indices"]>=bev["start"])&(backend["frame_indices"]<bev["settled_frame"])
                 manual["event"]=dict(bev,fit_frames=int(((tids>=fr[0])&(tids<fr[1])).sum()),fit_usable_rows=int((infit&sok).sum()),missing_motion_frames=[int(f) for f in tids[(tids>=bev["start"])&(tids<bev["settled_frame"])] if not np.any((backend["frame_indices"]==f)&sok)],
                     motion_usable_rows=int((motion&sok).sum()),note="fit window metrics are the segment '<event>_fit' above; frames before the actual init frame are missing data; settled context frames are pose checks only, not SysID fit data")
-            manual_overlay(out/"evaluation"/f"{path.stem}_manual.mp4",out/"frames",tids,sids,nearest,offset,backend,sok,emc,miou,mextra,K,T,vertices,fps,path.stem)
+            manual_overlay(out/"evaluation"/f"{path.stem}_manual.mp4",out/"frames",tids,sids,nearest,offset,backend,sok,emc,miou,mextra,K,T,info,fps,path.stem)
         summary=dict(manual_control=manual,clip=name,target=label,loadable=True,runtime_s=backend["runtime_s"],metadata=backend["meta"],rows=int(len(backend["frame_indices"])),rows_outside_clip=int((~backend["known"]).sum()),
             max_time_error_s=float(np.nanmax(backend["time_error"])) if backend["known"].any() else None,
             reported_valid=int(backend["valid"].sum()),finite=int(checks["finite"].sum()),rotation_ok=int(checks["rotation_ok"].sum()),max_orthogonality_error=float(np.nanmax(np.where(checks["finite"],checks["orthogonality_error"],np.nan))) if checks["finite"].any() else None,
@@ -591,11 +650,82 @@ def event_coverage(cfg,clips):
     with open(root/"event_coverage.csv","w",newline="") as fh:w=csv.DictWriter(fh,fieldnames=keys);w.writeheader();[w.writerow({k:flat(r.get(k)) for k in keys}) for r in rows]
     print(f"event coverage: {len(rows)} rows -> {root/'event_coverage.json'} / .csv");return rows
 
+def review_video(cfg,output=None):
+    """Mode review: ONE chronological top+side overlay of the prepared clip (run11 frames 30..438 = the whole source run minus the pre-release prefix
+    0..29) from the canonical per-event backend NPZ only. A mesh is drawn only on rows that are backend-valid, structurally usable and inside the
+    event tracking window: nothing is interpolated, no pose is carried across a gap, no baseline is drawn. Colour = configured role (PRIMARY green,
+    DIAGNOSTIC amber, everything else REJECTED red, labelled as not accepted). Writes the mp4 and a JSON sidecar with the per-event drawn frames."""
+    rv=cfg["review_video"];clip=next(c for c in cfg["clips"] if c["name"]==rv["clip"]);out=ROOT/cfg["output_root"]/clip["name"];ev=cfg.get("evaluate",{});tol=float(ev.get("time_tol_s",1e-3))
+    info=json.loads((out/"clip.json").read_text());cams=json.loads((out/"cameras.json").read_text());K=[np.array(cams["K_top"]),np.array(cams["K_side"])];T=np.array(cams["side_from_top"])
+    with np.load(out/"timestamps.npz") as d:tids=d["top_frame_ids"].astype(int);tt=d["top_times_s"];sids=d["side_frame_ids"];nearest=d["side_nearest_index"]
+    vertices=shape_points(info);fps=1/np.median(np.diff(tt)) if len(tt)>1 else 15.;slow=float(rv.get("slowdown",3))
+    from pose_backends import clip_events
+    events=clip_events(clip);roles={n:"PRIMARY" for n in rv["primary"]}|{n:"DIAGNOSTIC" for n in rv["diagnostic"]};colour=dict(PRIMARY=(0,200,0),DIAGNOSTIC=(0,191,255),REJECTED=(0,0,255))
+    poses={};records=[]
+    for e in events:
+        name=e["name"];role=roles.get(name,"REJECTED");s,fe,te=int(e["start"]),int(e["fit_end"]),int(e["track_end"]);path=out/"backends"/(rv.get("backend_overrides") or {}).get(name,rv["backend"].format(event=name))
+        rec=dict(event=name,role=role,review_status=(e.get("review") or {}).get("status"),review_reason=(e.get("review") or {}).get("reason"),tracking_window=[s,te],fit_window=[s,fe],
+            backend=path.name if path.exists() else None,drawn_frames=[],problem=None if path.exists() else "no canonical backend output")
+        if path.exists():
+            b,problem=load_backend(path,tids,tt)
+            if b is None:rec["problem"]=problem
+            else:
+                fi=b["frame_indices"];ok=b["valid"]&b["known"]&pose_checks(b["poses"],K,T,vertices,float(ev.get("orthogonality_tol",1e-3)))["structural_ok"]&(np.nan_to_num(b["time_error"],nan=np.inf)<=tol)&(fi>=s)&(fi<te)
+                for k in np.flatnonzero(ok):poses[int(fi[k])]=(name,role,b["poses"][k])
+                rec["drawn_frames"]=[int(f) for f in fi[ok]]
+        fit_frames=[int(f) for f in tids[(tids>=s)&(tids<fe)]];drawn=set(rec["drawn_frames"])
+        rec.update(fit_frames=fit_frames,fit_frames_drawn=[f for f in fit_frames if f in drawn],missing_fit_frames=[f for f in fit_frames if f not in drawn],context_frames_drawn=[f for f in rec["drawn_frames"] if f>=fe])
+        records.append(rec)
+    output=Path(output) if output else ROOT/rv["output"];output.parent.mkdir(parents=True,exist_ok=True)
+    FH=100;writer=cv2.VideoWriter(str(output),cv2.VideoWriter_fourcc(*"mp4v"),fps/slow,(2*W,H+FH))   # black footer below the full images: no text over the objects
+    if not writer.isOpened():raise RuntimeError(f"cannot open {output}")
+    def wrap(text,width,scale):
+        lines,cur=[],""
+        for w in text.split():
+            t=(cur+" "+w).strip()
+            if cur and cv2.getTextSize(t,0,scale,1)[0][0]>width:lines.append(cur);cur=w
+            else:cur=t
+        return lines+([cur] if cur else [])
+    short=lambda names:", ".join(n.replace("throw","") for n in names)
+    white=(255,255,255);key=[(f"green = PRIMARY fit event ({short(rv['primary'])})",colour["PRIMARY"]),(f"   amber = DIAGNOSTIC only ({short(rv['diagnostic'])})",colour["DIAGNOSTIC"]),("   red = REJECTED, not accepted",colour["REJECTED"]),("   no mesh = no usable row",white)]
+    note=wrap(f"frames {int(tids[0])}-{int(tids[-1])} of run11 rendered (0-{int(tids[0])-1} skipped: before the first release); nothing interpolated or carried across gaps; baselines not drawn; a drawn mesh is availability only, no accuracy claim",2*W-12,.42)
+    for ci,f in enumerate(tids):
+        f=int(f);s_=int(sids[nearest[ci]]);images=[cv2.imread(str(out/f"frames/top/{f:05d}.png")),cv2.imread(str(out/f"frames/side/{s_:05d}.png"))];e=next((x for x in events if int(x["start"])<=f<int(x["track_end"])),None);row=poses.get(f)
+        if e is None:line,col="no event: handling / between releases, nothing tracked",(200,200,200)
+        else:
+            role=roles.get(e["name"],"REJECTED");phase="fit window" if f<int(e["fit_end"]) else "settled context, not fit data";col=colour[role]
+            line=f"{e['name']} {role} ({(e.get('review') or {}).get('status')}) | {phase} | "+(("mesh = backend row, structural checks only"+(", NOT accepted" if role=="REJECTED" else "")) if row else "no mesh: missing or unusable row, nothing carried over")
+        for c,(im,cam) in enumerate(zip(images,(np.eye(4),T))):
+            if row is not None:
+                xy,z=project(vertices,cam@row[2],K[c])
+                if np.all(z>0) and np.max(abs(xy))<1e4:
+                    for u,v in shape_edges(info):cv2.line(im,tuple(np.rint(xy[u]).astype(int)),tuple(np.rint(xy[v]).astype(int)),colour[row[1]],2)
+            cv2.putText(im,f"{CAMERAS[c]} f{[f,s_][c]} t={tt[ci]-tt[0]:.2f}s"+(" (nearest capture, unsynced)" if c else ""),(6,18),0,.45,(0,255,255),1)
+        canvas=np.vstack([np.hstack(images),np.zeros((FH,2*W,3),np.uint8)]);y=H+20
+        for text in wrap(line,2*W-12,.45):cv2.putText(canvas,text,(6,y),0,.45,col,1);y+=18
+        x=6
+        for text,kc in key:cv2.putText(canvas,text,(x,y),0,.42,kc,1);x+=cv2.getTextSize(text,0,.42,1)[0][0]
+        y+=18
+        for text in note:cv2.putText(canvas,text,(6,y),0,.42,white,1);y+=18
+        writer.write(canvas)
+    writer.release();cap=cv2.VideoCapture(str(output));count=int(cap.get(cv2.CAP_PROP_FRAME_COUNT));cap.release()
+    meta=dict(output=str(output),clip=clip["name"],source="prepared clip PNGs (distinct hardware captures) of run11; whole source run except the pre-release prefix",rendered_frame_range=[int(tids[0]),int(tids[-1])],
+        frames_written=int(len(tids)),frame_count_in_file=count,frame_count_verified=count==len(tids),frame_size=[2*W,H+FH],playback_fps=fps/slow,slowdown=slow,canonical_backend=rv["backend"],backend_overrides=rv.get("backend_overrides"),roles=roles,
+        review_provenance=clip.get("review_provenance"),events=records,
+        meaning="drawn = backend-valid, structurally usable row inside the event tracking window; PRIMARY/DIAGNOSTIC/REJECTED are the configured review roles; a drawn mesh is availability, never accuracy; baselines are not drawn")
+    output.with_suffix(".json").write_text(json.dumps(meta,indent=1,default=float))
+    print(f"review video {output}: {len(tids)} frames written, {count} in file (verified {meta['frame_count_verified']}), {fps/slow:.2f} fps playback")
+    for r in records:print(f"  {r['event']} {r['role']}: fit frames drawn {len(r['fit_frames_drawn'])}/{len(r['fit_frames'])} {r['fit_frames_drawn']}, missing {r['missing_fit_frames']}, context drawn {len(r['context_frames_drawn'])}"+(f" [{r['problem']}]" if r['problem'] else ""))
+    return meta
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode",choices=("prepare","evaluate","coverage"));parser.add_argument("--config",default=str(ROOT/"configs/pose_benchmark.yaml"))
+    parser.add_argument("mode",choices=("prepare","evaluate","coverage","review"));parser.add_argument("--config",default=str(ROOT/"configs/pose_benchmark.yaml"))
     parser.add_argument("--clips",default=None,help="comma-separated clip names (default: all)");parser.add_argument("--also-baselines",action="store_true",help="evaluate the baseline subsets through the same checks")
-    args=parser.parse_args();cfg=yaml.safe_load(Path(args.config).read_text());wanted=args.clips.split(",") if args.clips else [c["name"] for c in cfg["clips"]]
+    parser.add_argument("--output",default=None,help="review mode: mp4 path override (default review_video.output)")
+    args=parser.parse_args();cfg=yaml.safe_load(Path(args.config).read_text())
+    if args.mode=="review":review_video(cfg,args.output);return
+    wanted=args.clips.split(",") if args.clips else [c["name"] for c in cfg["clips"]]
     clips=[c for c in cfg["clips"] if c["name"] in wanted]
     if len(clips)!=len(wanted):raise SystemExit(f"unknown clips: {sorted(set(wanted)-{c['name'] for c in clips})}")
     if args.mode=="coverage":event_coverage(cfg,clips);return
