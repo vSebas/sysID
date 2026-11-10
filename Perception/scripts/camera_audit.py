@@ -3,10 +3,16 @@
 Nothing here refits a calibration. Every number is a diagnostic of the recorded or refined models
 against image evidence that was not used to produce them. A low background-alignment error only
 shows that a camera did not move; it says nothing about stereo geometry or metric scale.
+
+Exception: `camera_audit.py wrist` (wrist_audit) does fit one diagnostic candidate, a constant run11 wrist_from_top SE3 from
+two resting poses, purely to size the recorded-chain error against held-out poses. It is written only into
+results/all_runs/calibration_audit/wrist/{summary.json,overview.jpg}, is never promoted, and never touches assets/calibration.
 """
 import json,time
 from pathlib import Path
-import cv2,numpy as np,yaml
+import cv2,h5py,numpy as np,yaml
+from scipy.optimize import least_squares,linear_sum_assignment
+from scipy.spatial.transform import Rotation
 from calibration import load_cameras,capture_times,epipolar
 from tracking import FaceTracker
 
@@ -271,8 +277,215 @@ def verdict_for_run(within,between,face):
         stereo_status=("independent face correspondences available (see sync/motion caveat per frame)" if independent else "evaluated poses overlap fit inputs" if evaluated else "no new cross-view face correspondences obtained" if face else "no textured object for a cross-view check"),
         metric_scale="not validated by this audit (epipolar residuals are scale-free)")
 
+# ---------------- wrist-camera alignment diagnostic (`camera_audit.py wrist`) ----------------
+WRIST_REFS=[39,90,125,165,215,260,295,340,375,410]   # run11 top frames: selected resting reference frames; no hardware sync with the wrist stream
+WRIST_FIT_REFS=(90,295);WRIST_HOLDOUT_REFS=(375,410)
+WRIST_SEED_RUNS=("run1","run2","run3","run4","run5")
+YELLOW,RED,GREEN=(0,255,255),(0,0,255),(0,220,0)
+
+def wrist_chain(dataset,rows=()):
+    """Recorded top->wrist camera chain per hdf5 row: inv(base_from_ee @ ee_from_wrist) @ base_from_top, stream wrist intrinsics.
+
+    obs.ee_matrix is stored row-major; the run is rejected if its translation column disagrees with obs.ee_position
+    or if the wrist stream reports nonzero distortion (no distortion adapter here).
+    """
+    meta=yaml.safe_load((dataset/"metadata.yml").read_text());intr=meta["camera_info"]["wrist"]["color_intrinsics"];wrist=meta["calibration"]["wrist"]
+    if np.any(np.asarray(intr["coeffs"])!=0):raise ValueError(f"{dataset.name}: nonzero wrist distortion coefficients {intr['coeffs']}")
+    K=np.array([[intr["fx"],0,intr["ppx"]],[0,intr["fy"],intr["ppy"]],[0,0,1.]]);ee_from_wrist=np.asarray(wrist["cached_cam_to_ee"])
+    cams,_=load_cameras(dataset,"stream")
+    with h5py.File(dataset/"trajectory.hdf5") as f:ee=f["obs/ee_matrix"][:].reshape(-1,4,4);pos=f["obs/ee_position"][:]
+    if not np.allclose(ee[:,:3,3],pos,atol=1e-6):raise ValueError(f"{dataset.name}: obs.ee_matrix row-major translation disagrees with obs.ee_position")
+    angles=Rotation.from_matrix(ee[:,:3,:3]);angular_range=float(np.degrees(np.max((angles[0].inv()*angles).magnitude())))
+    return dict(K=K,top=cams["top"],chains={int(r):np.linalg.inv(ee[r]@ee_from_wrist)@cams["top"]["T_base_camera"] for r in rows},
+        ee_speed_m_per_row=np.r_[0,np.linalg.norm(np.diff(pos,axis=0),axis=1)],
+        inventory=dict(calibration_id=meta["active_calibration_id"],calibration_created_at=meta["calibration"]["created_at"],
+            cached_cam_to_ee_translation_m=ee_from_wrist[:3,3].tolist(),handeye_residual_mm=wrist["cached_residual_mm"],handeye_residual_deg=wrist["cached_residual_deg"],
+            ee_matrix_row_major_matches_ee_position=True,ee_motion_range_m=np.ptp(pos,axis=0).tolist(),ee_angular_range_deg=angular_range,
+            robot_static=bool(np.ptp(pos,axis=0).max()<1e-3 and angular_range<.1),wrist_stream_intrinsics={k:intr[k] for k in ("fx","fy","ppx","ppy")}))
+
+def project_K(points,T,K):
+    local=points@T[:3,:3].T+T[:3,3];pix=local@K.T;return pix[:,:2]/pix[:,2:],local[:,2]
+
+def se3(v):T=np.eye(4);T[:3,:3]=Rotation.from_rotvec(v[:3]).as_matrix();T[:3,3]=v[3:];return T
+
+def locate_face(tracker,image):
+    """Template location with explicit status: located / lost / clipped (polygon leaves the image). Corners in template order."""
+    found=tracker.locate(image,refine=True)
+    if found is None:return dict(status="lost: template not located")
+    H,info=found;corners=tracker.project(H);rep=dict(H=H,corners=corners,inliers=info["inliers"],matches=info["matches"],correlation=info["correlation"])
+    if info["inliers"]<10 or (info["correlation"] or 0)<.7:rep["status"]=f"lost: inliers {info['inliers']} (>=10 needed), correlation {info['correlation']} (>=0.7 needed)"
+    elif np.any(corners<0) or np.any(corners[:,0]>image.shape[1]-1) or np.any(corners[:,1]>image.shape[0]-1):rep["status"]="clipped: face polygon leaves the image"
+    else:rep["status"]="located"
+    return rep
+
+def located_summary(rep):return {k:(v.tolist() if isinstance(v,np.ndarray) else v) for k,v in rep.items() if k!="H"}
+
+REST_SHIFT_PX=2.
+
+def neighbour_captures(ids,index):
+    """Previous and next distinct captures of a frame index (repeated video frames with the same capture time are skipped)."""
+    k=int(np.searchsorted(ids,index));return [int(ids[k+d]) for d in (-1,1) if 0<=k+d<len(ids)]
+
+def local_motion(tracker,frames,neighbours,corners):
+    """Image-stability heuristic: max corner displacement of the face located in neighbouring distinct captures.
+
+    Only neighbours where the face is located count. Resting requires >=1 located neighbour and a shift <= REST_SHIFT_PX;
+    it is an image heuristic, not a hardware-synchronised rest measurement.
+    """
+    shifts=[]
+    for n in neighbours:
+        rep=locate_face(tracker,frames[n]) if n in frames else {}
+        if rep.get("status")=="located":shifts.append(float(np.linalg.norm(rep["corners"]-corners,axis=1).max()))
+    return dict(heuristic="image stability of the located face in +-1 distinct captures",neighbours_checked=len(neighbours),neighbours_located=len(shifts),
+        max_corner_shift_px=max(shifts) if shifts else None,resting=bool(shifts) and max(shifts)<=REST_SHIFT_PX)
+
+def npz_face_corners(npz,frame):
+    """Four physical face corners (L,W,0 plane) of the cached top-camera pose, in top-camera coordinates."""
+    i=np.flatnonzero(npz["frame_ids"]==frame)
+    if not len(i):return None,"frame absent from the textured face cache"
+    if not npz["valid_pose"][i[0]]:return None,f"cached pose invalid: {npz['status'][i[0]]}"
+    L,W,_=npz["box_dimensions_m"];pose=npz["poses_top_camera_face"][i[0]]
+    local=np.array([[-L/2,-W/2,0],[L/2,-W/2,0],[L/2,W/2,0],[-L/2,W/2,0]]);return local@pose[:3,:3].T+pose[:3,3],"valid"
+
+def order_corners(points,projected,observed):
+    """Assign projected physical corners to template-located corners (toss references differ by the face's symmetry)."""
+    cost=np.linalg.norm(projected[:,None]-observed[None],axis=2);r,c=linear_sum_assignment(cost);perm=np.empty(4,int);perm[c]=r
+    return points[perm],float(np.sqrt(np.mean(cost[r,c]**2)))
+
+def face_texture_pairs(tracker,a_image,a_H,b_image,b_H):
+    """Image-plane correspondences between two located printed faces: SIFT between rectified patches, planar-consistency gate."""
+    pts=[]
+    for image,H in ((a_image,a_H),(b_image,b_H)):
+        patch=cv2.warpPerspective(image,np.linalg.inv(H),tracker.size);k,d=features(gray(patch),np.ones(patch.shape[:2],bool));pts.append((k,d,H))
+    pairs=mutual_matches(pts[0][1],pts[1][1],ratio=.8)
+    if len(pairs)<8:return np.zeros((0,2)),np.zeros((0,2))
+    a=cv2.perspectiveTransform(pts[0][0][pairs[:,0]][None].astype(np.float32),pts[0][2])[0];b=cv2.perspectiveTransform(pts[1][0][pairs[:,1]][None].astype(np.float32),pts[1][2])[0]
+    _,inl=cv2.findHomography(a,b,cv2.RANSAC,3.);keep=inl.ravel()>0 if inl is not None else np.zeros(len(a),bool)
+    return a[keep],b[keep]
+
+def draw_poly(canvas,poly,colour,offset=(0,0)):cv2.polylines(canvas,[np.rint(np.asarray(poly)+offset).astype(np.int32)],True,colour,1)
+
+def nearest_wrist(dataset,top_frames):
+    """{top frame: (nearest distinct wrist capture index, wrist-minus-top capture offset ms)}."""
+    tt=capture_times(dataset,"top");wids,wt=distinct_captures(dataset,"wrist");out={}
+    for f in top_frames:j=int(wids[np.argmin(abs(wt[wids]-tt[f]))]);out[int(f)]=(j,float(1000*(wt[j]-tt[f])))
+    return out
+
+def wrist_run11(tracker,npz):
+    """Independent face location in top and wrist at the reference frames, recorded-chain corner errors, and a held-out constant SE3 candidate."""
+    dataset=ROOT/"data/collection216/run11";nearest=nearest_wrist(dataset,WRIST_REFS);chain=wrist_chain(dataset,[j for j,_ in nearest.values()]);K=chain["K"]
+    tids,_=distinct_captures(dataset,"top");wids,_=distinct_captures(dataset,"wrist")
+    tneigh={f:neighbour_captures(tids,f) for f in WRIST_REFS};wneigh={j:neighbour_captures(wids,j) for j,_ in nearest.values()}
+    top_frames=read_samples(dataset,"top",[f for f in WRIST_REFS]+[n for v in tneigh.values() for n in v]);wrist_frames=read_samples(dataset,"wrist",[j for j,_ in nearest.values()]+[n for v in wneigh.values() for n in v])
+    refs=[];eligible={}
+    for f in WRIST_REFS:
+        j,dt=nearest[f];top=locate_face(tracker,top_frames[f]);wr=locate_face(tracker,wrist_frames[j])
+        rest={c:local_motion(tracker,fr,nb,r["corners"]) if r.get("status")=="located" else None for c,fr,nb,r in (("top",top_frames,tneigh[f],top),("wrist",wrist_frames,wneigh[j],wr))}
+        rep=dict(top_frame=f,wrist_frame=j,capture_offset_ms=dt,split="fit" if f in WRIST_FIT_REFS else "holdout" if f in WRIST_HOLDOUT_REFS else "report only",
+            top=located_summary(top),wrist=located_summary(wr),rest_check=rest)
+        points,status=npz_face_corners(npz,f);rep["cached_top_pose"]=status;reasons=[]
+        if points is not None and top["status"]=="located":
+            projected,_=project_K(points,np.eye(4),chain["top"]["K"]);points,rms=order_corners(points,projected,top["corners"]);rep["top_corner_rms_px"]=rms
+            if rms>4:reasons.append(f"top corner RMS {rms:.1f} px > 4 px")
+            if wr["status"]=="located":
+                predicted,depth=project_K(points,chain["chains"][j],K);err=np.linalg.norm(predicted-wr["corners"],axis=1)
+                rep["recorded_chain"]=dict(corner_errors_px=err.tolist(),rms_px=float(np.sqrt(np.mean(err**2))),positive_depth=bool(np.all(depth>0)),projected_corners=predicted.tolist())
+                if not rep["recorded_chain"]["positive_depth"]:reasons.append("recorded chain places face corners behind the wrist camera")
+            else:reasons.append("wrist face "+wr["status"])
+        else:reasons+=([] if points is not None else [status])+([] if top["status"]=="located" else ["top face "+top["status"]])
+        for c in ("top","wrist"):
+            if rest[c] is not None and not rest[c]["resting"]:reasons.append(f"{c} face not image-stable in neighbouring captures (shift {rest[c]['max_corner_shift_px']}, located neighbours {rest[c]['neighbours_located']})")
+        rep["eligible"]=not reasons and "recorded_chain" in rep
+        if reasons:rep["ineligible_because"]=reasons
+        if rep["eligible"]:eligible[f]=(points,wr["corners"])
+        rep["_images"]=(top_frames[f],wrist_frames[j],top,wr);refs.append(rep)
+    fit_frames=[f for f in WRIST_FIT_REFS if f in eligible];holdout=[f for f in WRIST_HOLDOUT_REFS if f in eligible];candidate=dict(fit_frames=fit_frames,holdout_frames=holdout)
+    T=None
+    if len(fit_frames)!=2:candidate.update(status=f"not fitted: both training poses must be eligible, got {fit_frames}")
+    else:
+        X=np.vstack([eligible[f][0] for f in fit_frames]);U=np.vstack([eligible[f][1] for f in fit_frames])
+        ok,rvec,tvec=cv2.solvePnP(X.astype(np.float64),U.astype(np.float64),K,None,flags=cv2.SOLVEPNP_SQPNP)
+        if not ok:candidate.update(status="not fitted: PnP initialisation failed")
+    if T is None and len(fit_frames)==2 and ok:
+        residual=lambda v:(project_K(X,se3(v),K)[0]-U).ravel();v0=np.r_[rvec.ravel(),tvec.ravel()]
+        sol=least_squares(residual,v0,loss="soft_l1",f_scale=2.);T=se3(sol.x);errors={}
+        for f,(P,obs) in eligible.items():
+            predicted,depth=project_K(P,T,K);e=np.linalg.norm(predicted-obs,axis=1)
+            errors[f]=dict(split="fit" if f in fit_frames else "holdout" if f in holdout else "report only",corner_errors_px=e.tolist(),rms_px=float(np.sqrt(np.mean(e**2))),positive_depth=bool(np.all(depth>0)))
+        fitted=bool(sol.success and np.isfinite(sol.x).all() and all(v["positive_depth"] for v in errors.values()))
+        candidate.update(status="fitted (diagnostic only)" if fitted else "fit failed or non-positive depth; candidate not usable",
+            wrist_from_top=T.tolist(),pnp_initial_rms_px=float(np.sqrt(np.mean(residual(v0)**2))),
+            fit_rms_px=float(np.sqrt(np.mean(np.concatenate([np.square(errors[f]["corner_errors_px"]) for f in fit_frames])))),
+            holdout_rms_px=float(np.sqrt(np.mean(np.concatenate([np.square(errors[f]["corner_errors_px"]) for f in holdout])))) if holdout else None,
+            per_frame=errors,rotation_vs_recorded_deg={int(j):float(np.degrees(np.linalg.norm(Rotation.from_matrix((T@np.linalg.inv(chain["chains"][j]))[:3,:3]).as_rotvec()))) for j,_ in nearest.values()},
+            translation_vs_recorded_m={int(j):float(np.linalg.norm(T[:3,3]-chain["chains"][j][:3,3])) for j,_ in nearest.values()},
+            meaning="Constant run11 wrist_from_top fitted to two resting poses with robust reprojection of the cached top-camera 3D corners onto independently located wrist corners. "
+                "Held-out frames are other resting poses of the same static robot configuration, not ground truth. It does not separate wrist hand-eye error from top-camera world anchoring, "
+                "cannot transfer to runs with a moving robot, and its metric scale is conditional on the current box dimensions and the top-camera baseline.")
+        if not fitted:T=None   # never drawn
+    tiles=[]
+    for rep in refs:
+        top_img,wr_img,top,wr=rep.pop("_images");canvas=np.hstack([top_img.copy(),wr_img.copy()]);f=rep["top_frame"]
+        if top.get("corners") is not None:draw_poly(canvas,top["corners"],YELLOW)
+        if wr.get("corners") is not None:draw_poly(canvas,wr["corners"],YELLOW,(640,0))
+        if "recorded_chain" in rep:draw_poly(canvas,rep["recorded_chain"]["projected_corners"],RED,(640,0))
+        if T is not None and f in eligible:draw_poly(canvas,project_K(eligible[f][0],T,K)[0],GREEN,(640,0))
+        text=f"run11 top f{f} wrist f{rep['wrist_frame']} dt {rep['capture_offset_ms']:+.1f}ms | {rep['split']} | top {top['status'].split(':')[0]} wrist {wr['status'].split(':')[0]}"
+        if "recorded_chain" in rep:text+=f" | recorded {rep['recorded_chain']['rms_px']:.1f}px"
+        if T is not None and f in eligible:text+=f" candidate {candidate['per_frame'][f]['rms_px']:.1f}px"
+        cv2.putText(canvas,text,(6,16),0,.42,YELLOW,1);tiles.append(canvas)
+    return dict(reference_frames=refs,candidate_wrist_from_top=candidate,chain=chain["inventory"]),tiles
+
+def wrist_seed_runs(tracker,cfg):
+    """Runs 1-5 at their configured top seed frame: locate the printed face in top and wrist; if both are found, score the recorded chain by epipolar residuals."""
+    reports={};tiles=[]
+    for name in WRIST_SEED_RUNS:
+        dataset=ROOT/f"data/collection216/{name}";f=int(cfg["runs"][name]["seeds"]["top"][0]["frame"]);(j,dt),=nearest_wrist(dataset,[f]).values();chain=wrist_chain(dataset,[j])
+        top_img=read_samples(dataset,"top",[f])[f];wr_img=read_samples(dataset,"wrist",[j])[j];top=locate_face(tracker,top_img);wr=locate_face(tracker,wr_img)
+        rep=dict(top_frame=f,wrist_frame=j,capture_offset_ms=dt,top=located_summary(top),wrist=located_summary(wr),
+            ee_speed_m_per_row_at_wrist_frame=float(chain["ee_speed_m_per_row"][j]),caveat="Moving robot: the chain uses the hdf5 row of the wrist frame; robot/camera timing is not hardware synchronised.")
+        canvas=np.hstack([top_img.copy(),wr_img.copy()])
+        for r,off in ((top,(0,0)),(wr,(640,0))):
+            if r.get("corners") is not None:draw_poly(canvas,r["corners"],YELLOW,off)
+        if top["status"]=="located" and wr["status"]=="located":
+            a,b=face_texture_pairs(tracker,top_img,top["H"],wr_img,wr["H"]);a=np.vstack([top["corners"],a]);b=np.vstack([wr["corners"],b])
+            cams={"top":dict(K=chain["top"]["K"],T_base_camera=np.eye(4)),"side":dict(K=chain["K"],T_base_camera=np.linalg.inv(chain["chains"][j]))}
+            e=epipolar(a,b,cams);rep.update(status="evaluated",correspondences=int(len(a)),recorded_chain_epipolar=dict(median_px=float(np.median(e)),p90_px=float(np.percentile(e,90)),corner_px=e[:4].tolist()),
+                note="Epipolar residuals only (no 3D fit here); scale-free, so they constrain relative rotation and baseline direction only.")
+            for p,q,err in zip(a,b,e):
+                colour=GREEN if err<=2 else (0,165,255) if err<=5 else RED;cv2.circle(canvas,tuple(np.rint(p).astype(int)),2,colour,-1);cv2.circle(canvas,tuple(np.rint(q+[640,0]).astype(int)),2,colour,-1)
+            text=f"{name} top f{f} wrist f{j} dt {dt:+.1f}ms | {len(a)} pts | recorded-chain epipolar median {np.median(e):.1f}px"
+        else:rep.update(status="inconclusive: printed face not located in both views");text=f"{name} top f{f} wrist f{j} | top {top['status'].split(':')[0]} wrist {wr['status'].split(':')[0]} | inconclusive"
+        cv2.putText(canvas,text,(6,16),0,.42,YELLOW,1);tiles.append(canvas);reports[name]=rep
+    return reports,tiles
+
+def wrist_audit():
+    out=ROOT/"results/all_runs/calibration_audit/wrist";out.mkdir(parents=True,exist_ok=True);started=time.perf_counter();cv2.setRNGSeed(0)
+    refined=json.loads((ROOT/"assets/collection216/calibration.json").read_text());tracker=face_trackers(refined["sharp_face_alignment"][0])["top"]
+    cfg=yaml.safe_load((ROOT/"configs/all_runs.yaml").read_text());npz=np.load(ROOT/cfg["runs"]["run11"]["textured_face_cache"])
+    inventory={}
+    for name in RUNS:
+        dataset=ROOT/f"data/collection216/{name}";chain=wrist_chain(dataset);times={c:capture_times(dataset,c) for c in ("top","wrist")};wids,_=distinct_captures(dataset,"wrist")
+        inventory[name]=dict(chain["inventory"],wrist_frames=int(len(times["wrist"])),wrist_distinct_captures=int(len(wids)),wrist_duration_s=float(times["wrist"][-1]-times["wrist"][0]),
+            wrist_minus_top_start_ms=float(1000*(times["wrist"][0]-times["top"][0])),ee_matrix_rows=int(len(chain["ee_speed_m_per_row"])))
+    print("WRIST run11",flush=True);run11,tiles=wrist_run11(tracker,npz)
+    print("WRIST seed runs",flush=True);seeds,seed_tiles=wrist_seed_runs(tracker,cfg)
+    summary=dict(scope="Wrist-camera alignment diagnostic (not a calibration update): printed-face template from run11 top f90 (calibration.json sharp_face_alignment) located independently in top and wrist images; "
+            "recorded chain inv(base_from_ee @ ee_from_wrist) @ base_from_top with cached_cam_to_ee and stream wrist intrinsics; run11 cached top-camera face poses from "+cfg["runs"]["run11"]["textured_face_cache"],
+        caveats=["Reference frames are selected resting frames; top and wrist streams are not hardware synchronised (capture offsets reported; +-1 frame rest check where the face is located).",
+            "Recorded-chain and candidate errors are image-plane corner errors against template-located corners, not ground-truth accuracy.",
+            "The candidate transform is a diagnostic only: not promoted, not written to assets/, not applicable to runs with a moving robot; it does not identify whether the wrist hand-eye or the top-camera world anchoring is at fault.",
+            "Metric scale is conditional on the current box dimensions and the recorded top/side baseline.",
+            "Lost (template not located / weak match) and clipped (polygon leaves the image) faces are reported separately and excluded; no success is inferred from them."],
+        wrist_metadata_inventory=inventory,run11=run11,seed_runs=seeds,overview="overview.jpg (observed yellow, recorded chain red, candidate green)",seconds=time.perf_counter()-started)
+    (out/"summary.json").write_text(json.dumps(summary,indent=1,default=lambda o:o.tolist() if isinstance(o,np.ndarray) else o.item() if isinstance(o,np.generic) else str(o)))
+    sheet(tiles+seed_tiles,out/"overview.jpg",columns=2,width=1280)
+    c=run11["candidate_wrist_from_top"];print(json.dumps(dict(candidate_status=c["status"],fit_frames=c["fit_frames"],holdout_frames=c["holdout_frames"],fit_rms_px=c.get("fit_rms_px"),holdout_rms_px=c.get("holdout_rms_px"),
+        seed_runs={k:v["status"] for k,v in seeds.items()},seconds=round(summary["seconds"],1)),indent=1))
+
 def main():
     import sys
+    if sys.argv[1:2]==["wrist"]:return wrist_audit()
     runs=sys.argv[1].split(",") if len(sys.argv)>1 else RUNS
     out=ROOT/"results/all_runs/calibration_audit";out.mkdir(parents=True,exist_ok=True);started=time.perf_counter()
     cv2.setRNGSeed(0);refined=json.loads((ROOT/"assets/collection216/calibration.json").read_text())

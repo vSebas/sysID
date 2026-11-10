@@ -1,15 +1,17 @@
 # Real-video adapter: run11 butter-box table releases -> SIMPLE rectangular-box scene -> EKI over joint friction + per-toss initial state.
 # Everything here is exploratory and conditional on the recorded stereo scale, the uniform-density COM and the assumed weights below.
-observations: ../results/table_releases/run11_all_throws/observations.npz   # relative to this file's directory (Perception/configs/), or absolute
-output: ../results/video_sysid
+observations: ../results/integration_candidates/box_table.npz   # staged by `prepare` (M3T event rows, static run11 table frame); relative to this file's directory, or absolute
+output: ../results/video_sysid/m3t_box_table   # earlier table_releases-based fits in ../results/video_sysid are left untouched
 sysid_scripts: ../../SysID/scripts     # Physics-Grounded_WMs/SysID/scripts: optimizers.py / optimizer_extensions.py (EKI); env VIDEO_SYSID_SCRIPTS overrides
-throws:                                # name -> throw_index in observations.npz and the reviewed post-release interval [start, end) in top frames
-  throw_02: {index: 1, frames: [84, 97]}
-  throw_04: {index: 3, frames: [159, 177]}
-min_rows_per_throw: 6
+throws:                                # name -> legacy throw_index (event number - 1) and the event fit interval [start, fit_end) in top frames; root-reviewed primary events only
+  throw_04: {index: 3, frames: [158, 164]}   # candidate_short_motion; frame 158 missing (init 159), 5 rows
+  throw_09: {index: 8, frames: [365, 370]}   # candidate_short_motion; best coverage, 5 rows
+min_rows_per_throw: 4                  # the two primary events have 5 accepted rows each; no sample quota is faked by adding settled context
 box:
   dimensions_m: [0.09623377402917657, 0.047341078981755824, 0.026]   # must match box_dimensions_m in the NPZ (conditional scale)
-  mass_kg: 0.25                        # assumed; a passive free box does not identify mass, it scales nothing observable here
+  mass_kg: 0.25                        # ASSUMED, not measured: the run5 lift weighing (mode `mass`) failed its controls and nothing was adopted; the passive fit is insensitive to it
+  mass_status: assumed_not_identified  # see mass_source quality field; never report this value as a measurement
+  mass_source: ../results/video_sysid/box_mass/summary.json
   com: uniform_density_geometric_center
 gravity_m_s2: 9.81                     # along -z of the table frame (z points up out of the table)
 dt: 0.001                              # SIMPLE step; the simulated trajectory is interpolated at the actual capture times
@@ -25,6 +27,44 @@ initial_state:                         # per toss: 12 coordinates around the fir
 observation_weights:                   # assumed whitening scales, not measured noise; no synthetic noise is added anywhere
   position_m: 0.005
   rotation_rad: 0.05
+mass_estimation:                       # mode `mass`: provisional weighing of the box from the recorded external-wrench estimate of the run5 lift. Review before adopting box.mass_kg.
+  trajectory: ../data/collection216/run5/trajectory.hdf5
+  output: ../results/video_sysid/box_mass
+  wrench_field: obs/O_F_ext_hat_K      # libfranka RobotState: estimated external wrench on the stiffness frame, base coordinates
+  wrench_sign: robot_on_environment    # libfranka RobotState doc: forces applied by the robot to the environment positive, by the environment on the robot negative. Alternative: environment_on_robot. Both are reported.
+  windows:                             # reviewed frame intervals [start, end); hand/table contacts (~200-260, ~560-600) excluded by construction
+    empty: [[0, 195], [600, 612]]
+    loaded: [[265, 555]]
+    empty_control: [[600, 612]]        # empty-vs-empty null check: final rest paired against the initial empty window [0,195)
+    contact_probe: [200, 215]          # approach frames at minimum height, used only to read the sign of a table-contact transient
+  acceleration_filter: {window: 7, order: 2}   # Savitzky-Golay on ee_position over actual timestamps (second derivative), 15 Hz capture
+  grid:                                # bounded sensitivity grid, all cells reported
+    posture_radius_rad: [0.15, 0.2, 0.3, 0.4]
+    max_speed_rad_s: [0.3, 0.6]
+    max_acceleration_m_s2: [0.15, 0.3]
+  max_speed_difference_rad_s: 0.3
+  selected: {posture_radius_rad: 0.2, max_speed_rad_s: 0.3, max_acceleration_m_s2: 0.3}
+  min_pairs: 8
+  block_bootstrap: {block_frames: 4, samples: 400, seed: 0}   # contiguous-block resampling of the paired loaded frames; conditional spread, not a calibrated CI
+  review_notes:                        # root review 2026-11-09, copied into summary.json provenance; conclusion: not identified, not adopted, box.mass_kg stays an assumption
+    - "Root agrees no trustworthy mass can be adopted; the sign is not flipped and negative estimates are not absolute-valued."
+    - "Joint-space check: Pinocchio 2.7 FK of assets/a4_assets/robots/fr3/v1/urdf/fr3.urdf (hand TCP, HDF5 matrices row-major, flange_to_ee not transposed) matches the recorded EE within 0.2 mm."
+    - "Quasi-static regression of recorded external joint torques on payload gravity + 7 constant biases: mass -0.0018 kg at speed < 0.1 rad/s, 0.0123 at < 0.2, 0.0183 at < 0.3; raw joint torques minus URDF gravity: -0.0063, 0.0090, 0.0097 kg with the same filters. The instability supports not_identified."
+    - "Final root review: no identifiable mass from run5; box.mass_kg 0.25 remains an UNCHANGED assumption for the passive box model and is not a measured value."
+integration_candidates:                # mode `prepare`: stage candidate trajectories for integration (no fits). Reviews and event bounds are read from pose_benchmark.yaml, not duplicated here.
+  output: ../results/integration_candidates
+  pose_benchmark_config: pose_benchmark.yaml
+  benchmark_root: ../results/pose_benchmark
+  dataset_root: ../data/collection216
+  box_table:
+    clip: run11_events_30_439
+    calibration: ../results/table_releases/run11_all_throws/observations.npz   # static table origin/basis (top camera), conditional box dimensions, legacy throw indices, face->centre shift
+    backend: "m3t_event_{event}_textured_face_top_side.npz"
+    events: {throw04: primary, throw07: secondary_partial_side_hand_occlusion, throw09: primary, throw10: limited_tail}   # root review roles; only primary events are in `throws`
+  tray_runs: {run1: run1_box_full, run2: run2_box_full, run3: run3_box_full, run4: run4_box_full}   # full M3T tracks, top-camera frame (no static table plane)
+  cube_table: {clip: run9_events_380_846, backend: "m3t_event_{event}_cube_fixed24_top_side.npz", events: [cube01, cube04, cube09]}
+  tape_table: {clip: run10_tape_full, backend: m3t_top_side.npz}
+  robot_lift_run: run5                 # manifest only: mass source; the visual pose after the grasp is not accepted
 optimizer:
   optimizer: eki
   max_evaluations: 1200                # total rollouts across the ensemble (iterations = max_evaluations / ensemble_size)

@@ -75,16 +75,24 @@ class FaceTracker:
         return result,dict(inliers=int(inliers.sum()),matches=int(keep.sum()),correlation=None)
 
 def segment(image,options):
+    """One object mask from a box prompt (options['box_xyxy']); the sam2 backend also takes optional 'positive' and
+    'negative' click lists [[x,y],...] in image pixels, and then the box may be omitted if a positive click is given."""
+    pos=[list(map(float,c)) for c in (options.get("positive") or [])];neg=[list(map(float,c)) for c in (options.get("negative") or [])]
+    box=options.get("box_xyxy")
     if options["backend"]=="sam2":
+        if box is None and not pos:raise ValueError("sam2 segment needs box_xyxy or at least one positive click")
         from sam2.build_sam import build_sam2
         from sam2.sam2_image_predictor import SAM2ImagePredictor
         model=build_sam2("configs/sam2.1/sam2.1_hiera_t.yaml",str(ROOT/"checkpoints/sam2.1_hiera_tiny.pt"),device="cuda")
         predictor=SAM2ImagePredictor(model)
+        clicks=pos+neg
+        points=np.array(clicks,dtype=np.float32).reshape(-1,2) if clicks else None;labels=np.array([1]*len(pos)+[0]*len(neg),dtype=np.int32) if clicks else None
         with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):
             predictor.set_image(cv2.cvtColor(image,cv2.COLOR_BGR2RGB))
-            masks,scores,_=predictor.predict(box=np.array(options["box_xyxy"]),multimask_output=True)
+            masks,scores,_=predictor.predict(point_coords=points,point_labels=labels,box=None if box is None else np.array(box,dtype=np.float32),multimask_output=True)
         mask=masks[int(np.argmax(scores))].astype(bool)
     elif options["backend"]=="sam3":
+        if pos or neg:raise ValueError("click prompts are only supported by the sam2 backend")
         from sam3.model_builder import build_sam3_image_model
         from sam3.model.sam3_image_processor import Sam3Processor
         checkpoint=ROOT/options.get("checkpoint","checkpoints/sam3.pt")

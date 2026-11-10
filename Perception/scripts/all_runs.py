@@ -3,8 +3,11 @@
 Usage (from Perception/): .venv/bin/python scripts/all_runs.py [run1,run9,...]   (default: every run in configs/all_runs.yaml)
 
 Per run and camera the full video is processed in bounded SAM2 windows with resumable, fingerprinted caches.
-Masks are carried between windows through one shared anchor frame, so every seed mask belongs to the exact
-image it annotates. No point tracker is used in this path. 3D poses come from fitting the configured
+Every window is conditioned on the camera's first configured seed (its exact image plus its box/clicks, decoded
+once), on the neighbouring window's boundary mask when that mask is usable, and on every seed inside the window,
+so each prompt belongs to the exact image it annotates and a lost object can be re-acquired from its reference
+appearance. The reference frame is conditioning memory only; it is never stored as a later observation. No point
+tracker is used in this path. 3D poses come from fitting the configured
 primitive (box or cylinder) to both silhouettes under the recorded stereo model; the reported position is the
 primitive's geometric centre (COM only under the explicit uniform-density assumption). Orientation is only as
 observable as the primitive's symmetry allows and is flagged accordingly. Dimensions of non-box objects are
@@ -21,7 +24,7 @@ from calibration import capture_times,load_cameras
 
 ROOT=Path(__file__).resolve().parents[1]   # Perception/ (this file lives in Perception/scripts/)
 CAMERAS=("top","side");W,H=640,480
-ALGORITHM="sam2-anchor-carry-v3"   # bump when the mask pipeline changes; invalidates window caches (v3: native-dtype autocast, single-frame seed fix)
+ALGORITHM="sam2-anchor-carry-v5"   # bump when the mask pipeline changes; invalidates window caches (v5: the first seed's image+prompt conditions every window; empty anchors no longer skip SAM2)
 
 # ----------------------------------------------------------------------------- video and models
 def distinct(dataset,camera):
@@ -50,21 +53,40 @@ class Models:
         self.offload_from=int(cfg["segmentation"].get("offload_state_from_frames",32))
         # Native autocast dtype: BF16 only where the GPU supports it in hardware (RTX 2060, capability 7.5, does not; emulated BF16 is several times slower than FP16).
         self.dtype=torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    def masks(self,images,seed_box=None,seed_mask=None,seed_index=0):
-        """Propagate one seed (box or mask at seed_index, which annotates images[seed_index]) over the given images."""
+    def masks(self,images,prompts=(),seed_mask=None,seed_index=0,seed_box=None):
+        """Register every prompt on the exact image it annotates, then propagate over the given images.
+
+        prompts: list of dicts with 'index' into images and a 'box' [x0,y0,x1,y1] and/or 'positive'/'negative' click lists [[x,y],...].
+        seed_mask: optional carried mask annotating images[seed_index] (anchor frame). seed_box: legacy single box at seed_index.
+        All prompt frames are conditioning frames of the same object and all of them stay in memory for every propagated frame;
+        prompt frames keep the mask predicted from their own prompt. Propagation runs forward from the first prompt frame
+        when frames follow it and backward from the first prompt frame when frames precede it."""
+        prompts=[dict(p) for p in prompts]
+        if seed_box is not None:prompts.append(dict(index=seed_index,box=seed_box))
+        indices=[int(p["index"]) for p in prompts]+([int(seed_index)] if seed_mask is not None else [])
+        if not indices:raise ValueError("SAM2 needs at least one prompt or a carried mask")
+        if len(set(indices))!=len(indices):raise ValueError(f"repeated prompt frame indices {sorted(indices)}")
+        if min(indices)<0 or max(indices)>=len(images):raise ValueError(f"prompt index outside the {len(images)} given images: {sorted(indices)}")
+        first=min(indices)
         with tempfile.TemporaryDirectory(prefix="sia_sam2_") as folder:
             for k,im in enumerate(images):cv2.imwrite(f"{folder}/{k:05d}.jpg",im,[cv2.IMWRITE_JPEG_QUALITY,95])
             offload=len(images)>=self.offload_from
             with torch.inference_mode(),torch.autocast("cuda",dtype=self.dtype):
                 state=self.sam.init_state(video_path=folder,offload_video_to_cpu=True,offload_state_to_cpu=offload)
-                if seed_box is not None:_,_,logits=self.sam.add_new_points_or_box(state,seed_index,1,box=np.array(seed_box,dtype=np.float32))
-                else:_,_,logits=self.sam.add_new_mask(state,seed_index,1,torch.from_numpy(seed_mask))
                 out=np.zeros((len(images),H,W),bool)
-                out[seed_index]=(logits[0,0]>0).cpu().numpy()   # seed frame from the prompt itself: with a single image neither propagation loop runs
-                if seed_index<len(images)-1:
-                    for idx,_,logits in self.sam.propagate_in_video(state,start_frame_idx=seed_index):out[idx]=(logits[0,0]>0).cpu().numpy()
-                if seed_index>0:
-                    for idx,_,logits in self.sam.propagate_in_video(state,start_frame_idx=seed_index,reverse=True):out[idx]=(logits[0,0]>0).cpu().numpy()
+                if seed_mask is not None:
+                    _,_,logits=self.sam.add_new_mask(state,int(seed_index),1,torch.from_numpy(np.ascontiguousarray(seed_mask,dtype=bool)));out[int(seed_index)]=(logits[0,0]>0).cpu().numpy()
+                for p in prompts:
+                    pos=[list(map(float,c)) for c in (p.get("positive") or [])];neg=[list(map(float,c)) for c in (p.get("negative") or [])];clicks=pos+neg
+                    points=np.array(clicks,dtype=np.float32).reshape(-1,2) if clicks else None;labels=np.array([1]*len(pos)+[0]*len(neg),dtype=np.int32) if clicks else None
+                    box=None if p.get("box") is None else np.array(p["box"],dtype=np.float32).reshape(4)
+                    if box is None and not pos:raise ValueError(f"prompt at index {p['index']} needs a box or a positive click")
+                    _,_,logits=self.sam.add_new_points_or_box(state,int(p["index"]),1,points=points,labels=labels,box=box)
+                    out[int(p["index"])]=(logits[0,0]>0).cpu().numpy()   # prompt frames come from the prompt itself: with a single image neither propagation loop runs
+                if first<len(images)-1:
+                    for idx,_,logits in self.sam.propagate_in_video(state,start_frame_idx=first):out[idx]=(logits[0,0]>0).cpu().numpy()
+                if first>0:
+                    for idx,_,logits in self.sam.propagate_in_video(state,start_frame_idx=first,reverse=True):out[idx]=(logits[0,0]>0).cpu().numpy()
                 self.sam.reset_state(state)
             del state
         gc.collect();torch.cuda.empty_cache();return out
@@ -72,37 +94,60 @@ class Models:
 def pack(masks):return np.packbits(masks.reshape(len(masks),-1),axis=1)
 def unpack(bits,n):return np.unpackbits(bits,axis=1,count=H*W).reshape(n,H,W).astype(bool)
 
+def seed_prompts(seeds):
+    """Normalise the seed list of one camera: {video frame: dict(box, positive, negative)}. Each seed needs a distinct
+    frame and a box or at least one positive click; clicks are [[x,y],...] pixel coordinates in that frame."""
+    out={}
+    for s in seeds:
+        frame=int(s["frame"]);box=s.get("box");pos=s.get("positive") or [];neg=s.get("negative") or []
+        if frame in out:raise ValueError(f"seed frame {frame} listed twice; merge its prompts into one entry")
+        if box is not None and len(box)!=4:raise ValueError(f"seed frame {frame}: box must be [x0,y0,x1,y1]")
+        if any(len(c)!=2 for c in [*pos,*neg]):raise ValueError(f"seed frame {frame}: clicks must be [x,y] pairs")
+        if box is None and not pos:raise ValueError(f"seed frame {frame}: needs a box or at least one positive click")
+        out[frame]=dict(box=None if box is None else [float(v) for v in box],positive=[[float(x),float(y)] for x,y in pos],negative=[[float(x),float(y)] for x,y in neg])
+    if not out:raise ValueError("no seeds configured")
+    return out
+
 def fingerprint(cfg,run,name):
-    """Cache key over everything that changes the masks: algorithm version, seeds, window size, checkpoint, gates used by carry."""
-    key=dict(algorithm=ALGORITHM,seeds=run["seeds"][name],window=cfg["window_frames"],checkpoint=cfg["segmentation"]["checkpoint"],min_mask_px=cfg["gates"]["min_mask_px"])
+    """Cache key over everything that changes the masks: algorithm version, every prompt (frame, box, clicks), window size, checkpoint, gates used by carry."""
+    prompts=[dict(frame=f,**p) for f,p in sorted(seed_prompts(run["seeds"][name]).items())]
+    key=dict(algorithm=ALGORITHM,seeds=prompts,window=cfg["window_frames"],checkpoint=cfg["segmentation"]["checkpoint"],min_mask_px=cfg["gates"]["min_mask_px"])
     return hashlib.sha1(json.dumps(key,sort_keys=True).encode()).hexdigest()[:10]
 
 def segment_camera(cfg,run,name,dataset,out,models):
-    """Windowed SAM2 masks for one camera. Each window beyond the seeded one is seeded through one anchor frame shared
-    with the already-processed neighbour, so the seed mask annotates exactly the image it is applied to. Backward
-    windows are anchored at the original seed window, never at the end of the video."""
+    """Windowed SAM2 masks for one camera. Each window's SAM2 context is, in capture order, the union of: the reference
+    frame (the camera's first configured seed, decoded once, always registered with its own box/clicks), the anchor frame
+    shared with the already-processed neighbour when its carried mask is usable, and the window frames themselves, each
+    seed among them registered as a prompt on its own exact image. A frame that is both anchor and seed is conditioned
+    by its manual prompt, not by the carried mask. Only the window frames' masks are stored; the reference and anchor are
+    conditioning memory, not observations. Backward windows are anchored at the first seed window, never at the video end."""
     ids,times=distinct(dataset,name);cache=out/"cache";cache.mkdir(parents=True,exist_ok=True);video=Video(dataset/f"{name}_color.mp4")
-    seeds={int(s["frame"]):s["box"] for s in run["seeds"][name]};n=len(ids);size=cfg["window_frames"];fp=fingerprint(cfg,run,name)
+    seeds=seed_prompts(run["seeds"][name]);n=len(ids);size=cfg["window_frames"];fp=fingerprint(cfg,run,name);known=set(int(f) for f in ids)
+    missing=[f for f in seeds if f not in known]
+    if missing:raise ValueError(f"{name} seed frames {missing} are not distinct captures of this video; prompts are never attached to a different image")
     masks=np.zeros((n,H,W),bool);log=[];edge={}   # edge[frame index] = mask of a processed window's boundary frame
-    first_seed=min(seeds);start_index=int(np.searchsorted(ids,first_seed))
+    reference=min(seeds);start_index=int(np.searchsorted(ids,reference));ref_image=video.frames([reference])[0]   # decoded once, reused by every window
     order=[(s,min(s+size,n)) for s in range(start_index,n,size)]+[(max(s-size,0),s) for s in range(start_index,0,-size)]
     for lo,hi in order:
         forward=lo>=start_index;path=cache/f"{name}_{fp}_w{lo:05d}_{hi:05d}.npz";wids=ids[lo:hi]
         if path.exists():
             with np.load(path) as d:m=unpack(d["masks"],hi-lo);status=str(d["status"])
             masks[lo:hi]=m;edge[lo]=m[0];edge[hi-1]=m[-1];log.append(dict(window=[int(lo),int(hi)],status=status,cached=True));continue
-        inside=[k for k,f in enumerate(wids) if int(f) in seeds]
-        if inside:
-            k=inside[0];images=video.frames(wids);m=models.masks(images,seed_box=seeds[int(wids[k])],seed_index=k);status="seeded by box"
-        else:
-            anchor=lo-1 if forward else hi   # frame whose mask is known from the neighbouring window
-            carried=edge.get(anchor)
-            if carried is None or carried.sum()<cfg["gates"]["min_mask_px"]:
-                m=np.zeros((hi-lo,H,W),bool);status="object lost: empty anchor mask"
-            else:
-                if forward:images=video.frames(np.r_[ids[anchor],wids]);m=models.masks(images,seed_mask=carried,seed_index=0)[1:]
-                else:images=video.frames(np.r_[wids,ids[anchor]]);m=models.masks(images,seed_mask=carried,seed_index=len(wids))[:-1]
-                status=f"carried through anchor frame {int(ids[anchor])}"
+        anchor=lo-1 if forward else hi   # index whose mask is known from the neighbouring window (absent for the first seed window)
+        carried=edge.get(anchor);anchor_frame=int(ids[anchor]) if 0<=anchor<n else None
+        if carried is not None and carried.sum()<cfg["gates"]["min_mask_px"]:carried=None
+        context=sorted({*map(int,wids),reference,*([anchor_frame] if carried is not None else [])})   # chronological, duplicates merged
+        at={f:k for k,f in enumerate(context)};decoded=iter(video.frames([f for f in context if f!=reference]))
+        images=[ref_image if f==reference else next(decoded) for f in context]
+        prompts=[dict(seeds[f],index=at[f]) for f in context if f in seeds]   # reference, in-window corrections, and a seeded anchor
+        use_mask=carried is not None and anchor_frame not in seeds   # a seeded anchor keeps its manual prompt instead of the carried mask
+        m=models.masks(images,prompts=prompts,seed_mask=carried if use_mask else None,seed_index=at[anchor_frame] if use_mask else 0)[[at[int(f)] for f in wids]]
+        corrections=[f for f in context if f in seeds and f!=reference]
+        status=f"reference prompt at frame {reference}"+(" inside window" if lo<=start_index<hi else "")
+        if corrections:status+=f"; correction prompt(s) at frame(s) {corrections}"
+        if use_mask:status+=f"; carried through anchor frame {anchor_frame}"
+        elif carried is not None:status+=f"; anchor frame {anchor_frame} conditioned by its own prompt"
+        elif anchor_frame is not None and anchor in edge:status+="; empty anchor mask: attempting recovery from reference appearance"
         masks[lo:hi]=m;edge[lo]=m[0];edge[hi-1]=m[-1]
         np.savez_compressed(path,masks=pack(m),status=status,frame_ids=wids,algorithm=ALGORITHM)
         log.append(dict(window=[int(lo),int(hi)],status=status,cached=False));print(f"  {name} window {lo}-{hi}: {status}",flush=True)
@@ -301,7 +346,7 @@ def process_run(cfg,name,models):
         table_frame="static table plane from calibration.json" if run["support"]=="static_table" else f"none: support '{run['support']}' moves or is uncertain; camera-relative trajectory only",
         textured_face_rows=int(textured["valid_pose"].sum()) if textured else None,
         primary_6d_source=run.get("textured_face_cache") or "none: silhouette poses only",
-        wrist_camera="not used: moving view without verified hand-eye/FK chain",
+        wrist_camera="not used by this top/side pipeline: recorded hand-eye and robot poses exist, but their alignment is only provisionally checked (camera_audit.py wrist), not verified",
         scale_status=calib["scale_status"],ready_for_sysid=False,seconds=time.perf_counter()-started)
     (out/"summary.json").write_text(json.dumps(summary,indent=1,default=float));print("DONE",name,json.dumps({k:summary[k] for k in ("geometry_status","accepted_poses","rejection_reasons","mask_coverage","motion_episodes")},default=float),flush=True)
     return summary

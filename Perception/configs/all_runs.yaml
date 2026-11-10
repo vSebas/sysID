@@ -31,8 +31,9 @@ objects:
     symmetry: "Silhouette-only pose: orientation known modulo the box's 4-element symmetry group; texture not used in the generic fit. For run11 the textured face cache is the primary 6-D source."
   red_cube:
     shape: box
-    dimensions_m: [0.03, 0.03, 0.03]     # starting value only; refitted from rest-frame silhouettes (conditional scale)
-    fit_dimensions: cube
+    dimensions_m: [0.024, 0.024, 0.024]  # fixed: 2 * collider half_size of the release asset (user-confirmed same physical object)
+    fit_dimensions: false
+    dimension_source: assets/a4_assets/objects/red_cube/v2/meta.json
     symmetry: "Cube: 24-fold rotational symmetry; the silhouette fixes orientation only modulo those 24 elements. Orientation reported for completeness, not identifiable, not a friction-fitting input."
   round_container:
     shape: cylinder
@@ -45,16 +46,30 @@ objects:
     fit_dimensions: cylinder
     symmetry: "Bottle approximated by one cylinder (neck/cap ignored): yaw about the axis is unobservable and ambiguous; the approximation adds silhouette error. Position and axis direction only."
 runs:
-  run1:  {object: butter_box, support: moving_tray, seeds: {top: [{frame: 0, box: [172, 200, 262, 270]}], side: [{frame: 0, box: [355, 395, 425, 445]}]}}
-  run2:  {object: butter_box, support: moving_tray, seeds: {top: [{frame: 0, box: [175, 215, 268, 285]}], side: [{frame: 0, box: [305, 410, 375, 478]}]}}
-  run3:  {object: butter_box, support: moving_tray, seeds: {top: [{frame: 0, box: [172, 135, 262, 210]}], side: [{frame: 0, box: [290, 385, 370, 440]}]}}
-  run4:  {object: butter_box, support: moving_tray, seeds: {top: [{frame: 0, box: [215, 175, 315, 265]}], side: [{frame: 0, box: [325, 415, 405, 470]}]}}
-  run5:  {object: butter_box, support: cloth_on_table_robot_interaction, seeds: {top: [{frame: 0, box: [122, 160, 218, 220]}], side: [{frame: 0, box: [295, 400, 355, 450]}]}}
+  # Box prompts below were visually checked frame by frame; side clicks: positive on the printed face, negative on tray/cloth/robot neighbours.
+  run1:  {object: butter_box, support: moving_tray,
+          seeds: {top: [{frame: 0, box: [172, 211, 262, 267]}],
+                  side: [{frame: 0, box: [360, 412, 407, 464], positive: [[380, 433], [371, 451]], negative: [[350, 430], [417, 431], [400, 403]]},
+                         {frame: 716, box: [341, 401, 377, 449], positive: [[358, 420], [354, 439]], negative: [[331, 410], [385, 421], [358, 395]]},
+                         {frame: 1197, box: [370, 340, 411, 385], positive: [[389, 354], [382, 371]], negative: [[361, 357], [419, 354], [393, 396]]}]}}
+  run2:  {object: butter_box, support: moving_tray,
+          seeds: {top: [{frame: 0, box: [173, 211, 268, 276]}],
+                  side: [{frame: 0, box: [370, 414, 407, 466], positive: [[385, 435], [379, 451]], negative: [[358, 440], [417, 435], [390, 405]]}]}}
+  run3:  {object: butter_box, support: moving_tray,
+          seeds: {top: [{frame: 0, box: [166, 147, 248, 192]}],
+                  side: [{frame: 0, box: [297, 395, 357, 441], positive: [[323, 413], [318, 427]], negative: [[286, 417], [368, 419], [337, 387]]}]}}
+  run4:  {object: butter_box, support: moving_tray,
+          seeds: {top: [{frame: 0, box: [219, 183, 305, 237]}],
+                  side: [{frame: 0, box: [355, 391, 400, 436], positive: [[374, 410], [367, 424]], negative: [[345, 414], [411, 414], [384, 384]]}]}}
+  run5:  {object: butter_box, support: cloth_on_table_robot_interaction,
+          seeds: {top: [{frame: 0, box: [122, 160, 218, 220]}],
+                  side: [{frame: 0, box: [298, 415, 357, 467], positive: [[326, 434], [317, 452]], negative: [[285, 440], [368, 440], [330, 400]]}]}}
   run6:  {object: bottle, support: moving_tray, geometry_frame: 0, seeds: {top: [{frame: 0, box: [175, 100, 245, 265]}], side: [{frame: 0, box: [355, 310, 405, 440]}]}}
   run7:  {object: bottle, support: moving_tray, geometry_frame: 0, seeds: {top: [{frame: 0, box: [180, 85, 250, 245]}], side: [{frame: 0, box: [345, 315, 395, 440]}]}}
   run8:  {object: bottle, support: moving_tray, geometry_frame: 0, seeds: {top: [{frame: 0, box: [190, 100, 260, 265]}], side: [{frame: 0, box: [360, 335, 405, 455]}]}}
   run9:  {object: red_cube, support: static_table, geometry_frame: 752, seeds: {top: [{frame: 752, box: [115, 235, 153, 272]}], side: [{frame: 752, box: [345, 450, 375, 480]}]}}
   run10: {object: round_container, support: static_table, geometry_frame: 178, seeds: {top: [{frame: 178, box: [155, 70, 235, 145]}], side: [{frame: 178, box: [245, 370, 305, 440]}]}}
   run11: {object: butter_box, support: static_table, textured_face_cache: results/table_releases/run11_all_throws/observations.npz,
-          seeds: {top: [{frame: 168, box: [117, 185, 218, 255]}], side: [{frame: 168, box: [320, 420, 365, 478]}]}}
+          seeds: {top: [{frame: 168, box: [107, 185, 211, 242]}],
+                  side: [{frame: 168, box: [320, 420, 366, 478], positive: [[343, 437], [334, 463]], negative: [[310, 446], [377, 447]]}]}}
 table_x_axis: [1.0, 0.0, 0.0]
