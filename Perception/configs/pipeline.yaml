@@ -1,0 +1,135 @@
+# Perception pipeline settings (the only settings file). Paths are relative to Perception/.
+# Frames: world = robot base (z up), metres; times in seconds since the first trajectory row (step_start) of the recording.
+# FoundationPose poses are object-in-own-camera; input.json cameras[view].W is base_from_camera. Exposure settings are in 100 us units.
+
+paths:
+  data: data                      # raw recordings data/<collectionNNN>/<run> (read-only)
+  sysid_scripts: ../SysID/scripts # optimizers.py (EKI, CEM) used by scripts/video_sysid.py
+  gpu_lock: /tmp/sia_perception_gpu.lock   # shared lock of every GPU job on this machine (not a pipeline file)
+
+assets:
+  mesh: assets/libero_butter_s0.01/libero_butter_visual.obj   # LIBERO butter visual mesh in metres (OBJ units x 0.01), origin at its bounding-box centre
+  mesh_extents_m: [0.10330136, 0.05282638, 0.02393628]        # that mesh's bounding box (x long, y middle, z short)
+  box_dimensions_m: [0.09623377402917657, 0.047341078981755824, 0.026]   # the real butter box = the simulator box
+
+containers:
+  foundationpose: sia-foundationpose   # FoundationPose with patches/foundationpose-memory.patch; Perception/ mounted at /perception = its working folder
+  simple: sia-simple                   # SIMPLE simulator; the repository mounted at /workspace
+  workspace: /workspace/Perception     # Perception/ inside the SIMPLE container
+  python_env: LD_LIBRARY_PATH=/usr/lib:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64   # environment of the FoundationPose call
+
+# Reviewed clip selections. Each set: selection JSON (format in scripts/clips.py), capture-settings records checked against it, and the folder
+# holding one sub-folder per prepared clip. Old collection223 entries name a run number instead of source/clip: `source`, `folder_name` and
+# `clip_name` give their source run, sub-folder and clip name.
+clip_sets:
+  collection226_228:
+    selection: results/collection226_228_libero_exposure_inputs/selection.json
+    capture_settings: [results/collection226_228_libero_exposure_inputs/capture_settings.json]
+    folder: results/dense_fp_2026-11-20/collection226_228
+  collection221_223:
+    selection: results/collection221_223_libero_exposure_inputs/selection.json
+    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
+    folder: results/dense_fp_2026-11-20/collection221_223
+  collection223_first:
+    selection: results/collection223_libero_exposure_inputs/selection_first_throws.json
+    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
+    folder: results/dense_fp_2026-11-20/collection223
+    source: collection223/run{run}
+    folder_name: run{run}
+    clip_name: collection223_run{run}_first
+    only: [11, 12, 14, 16]          # the other first throws of that selection were not carried into the dense run
+    flight_rows: {11: [16, 16], 12: [18, 19], 14: [16, 16], 16: [17, 19]}   # clip indices [first, last] of flight, labelled from the left-view frames (no release/landing label)
+  collection223_repeat2:
+    selection: results/collection223_libero_exposure/repeat2_inputs/repeat2_selection.json
+    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
+    folder: results/dense_fp_2026-11-20/collection223/repeat2
+    source: collection223/run{run}
+    folder_name: run{run}
+    clip_name: collection223_run{run}_repeat2
+    only: [12, 16]
+    flight_rows: {12: [6, 7], 16: [8, 10]}
+  collection223_repeat3:
+    selection: results/collection223_libero_exposure/repeat3_inputs/repeat3_selection.json
+    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
+    folder: results/dense_fp_2026-11-20/collection223/repeat3
+    source: collection223/run{run}
+    folder_name: run{run}
+    clip_name: collection223_run{run}_repeat3
+    only: [12, 16]
+    flight_rows: {12: [6, 6], 16: [8, 9]}
+  collection224_robot:              # robot accuracy check only (box held in the gripper); not a throw set
+    selection: results/collection224_robot_accuracy_inputs/selection.json
+    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
+    folder: results/collection224_robot_accuracy
+
+prepare:
+  max_clip_s: 2.5                   # upper bound on end_s - start_s
+  depth_scale_m_per_unit: 0.001     # ASSUMED from the earlier live SDK readback; not saved with the recordings
+  depth_offset_limit_ms: 40         # a depth frame whose capture differs from its colour frame by more is zeroed (missing)
+  sam2_checkpoint: checkpoints/sam2.1_hiera_tiny.pt
+  sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml   # inside the sam2 package
+  sam2_offload_state_from_frames: 32
+
+poses:                              # FoundationPose register: one independent registration per row and camera from its SAM2 mask
+  threads: 4
+  seed: 0
+  timeout_s: 3600                   # per container call; the call is killed (process group) when it runs over, still holding the GPU lock
+
+analysis:
+  gap_ms: 90                        # capture gap of one camera that splits fit and jump segments
+  below_table_mm: 10                # lowest box point more than this under the run's own resting table height = implausible
+  jump_base_mm: 15                  # position jump test: tolerance 0.5 a_max dt1 dt2 + this
+  a_max_m_s2: {rest: 0.0, slide: 10.0, flight: 9.81, pre_release: 30.0}
+  rot_jump_rest_deg: 10             # rotation jump at rest (both neighbours, after D2 resolution)
+  flat_tilt_deg: 2.8647889756541165 # 0.05 rad (the rotation weight of the friction fit): "flat" at rest
+  velocity_fits: [[5, 2], [3, 1]]   # local polynomial fits [samples, order] on accepted samples, first that fits
+  depth_check:                      # raw table depth vs the calibrated board plane (rest rows, box and > 60 mm off-plane pixels excluded)
+    pixel_step: 4
+    frames: 6
+    box_margin_px: 25
+
+depth_correction:                   # each pose moved toward its own camera by one range per camera and calibration (median table range error)
+  kind: constant range shift along the line of sight
+
+robot_check:                        # collection224 run4, box held in the gripper, every row
+  clip: robot_c224r4
+  source: data/_excluded/collection224/run4      # read in place
+  table_from: collection223/run11                # same calibration and day: board plane for the absolute height
+  table_point_xy_m: [0.49, 0.013]                # base-frame point under the held box where that plane height is taken
+  grasp_s: [11.95, 12.37]                        # fingers closed on the box standing on the table
+  hold_s: [23.29, 24.30]                         # final static hold before the fingers open
+
+friction:                           # box on the table from hand throws (slide + rest), SIMPLE through scripts/video_sysid.py
+  mass_kg: 0.085                    # user-weighed (kitchen scale, about 0.090 kg then 0.085 kg); mass cancels for Coulomb sliding
+  mass_source: user kitchen scale 2026-11-20 (about 0.090 kg, about 0.085 kg after some rice grains fell out)
+  rest_kept_s: 0.30                 # rest samples kept after the last slide row
+  min_slide_samples: 4
+  min_start_speed_m_s: 0.10
+  tumble: {tilt_deg: 15.0, share: 0.3333333333333333, bounce_z_mm: 15.0}
+  first_pass: {'8 ms / gain 80': [collection226, collection223/run16], '6 ms / gain 80': [collection227]}
+  second_pass: [collection223/run5, collection223/run6, collection223/run11, collection223/run12, collection223/run14, collection221]
+  holdouts: [hand80_c226r4b, collection223_run16_repeat3, hand60_c227r1a]   # fixed before any fit (median-slide-sample rule)
+  variants: [corr_left, uncorr_left, fused]    # series compared; corr_left is the main one
+  workers: 10
+  fit_timeout_s: 2400
+  model:                            # written into every per-fit video_sysid config
+    gravity_m_s2: 9.81
+    dt: 0.001
+    contact_penetration_tolerance_m: 0.015       # measured first slide poses lie up to about 9 mm inside the table plane
+    min_rows_per_throw: 4
+    friction: {bounds: [0.05, 1.0], initial: 0.4}
+    initial_state: {position_m: 0.02, rotation_rad: 0.2, linear_velocity_m_s: 1.0, angular_velocity_rad_s: 12.0}
+    observation_weights: {position_m: 0.005, rotation_rad: 0.05}
+    prior_std: 0.08                 # start spread of the per-throw states (fraction of the bound width), the same for EKI and CEM
+    methods:
+      eki: {strict_budget: true, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}
+      cem: {strict_budget: true, cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}}
+  tray:                             # box on the tray held by the robot: moving floor plane from the robot pose
+    slide_speed_m_s: 0.03
+    min_slide_samples: 6
+    smoothing: {window: 9, order: 3}
+    pad_s: 0.6
+    ensemble_size: 48
+    population_size: 64
+    budget: 2048
+    workers: 4

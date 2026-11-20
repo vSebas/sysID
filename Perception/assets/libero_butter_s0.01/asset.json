@@ -1,0 +1,93 @@
+{
+  "id": "libero_butter_s0.01_623e971d9bf5",
+  "obj": "results/collection223_libero_exposure/assets/libero_butter_s0.01_623e971d9bf5/libero_butter_visual.obj",
+  "scale": 0.01,
+  "frame": "axes of LIBERO butter.obj (x long, y middle, z short), origin at its axis-aligned bounding-box centre, metres = OBJ units x scale; cuboid_from_asset = identity up to the cuboid D2 group, branch chosen by texture",
+  "centre_obj_units": [
+    -0.00042199999999992244,
+    0.03286900000000004,
+    0.0
+  ],
+  "extents_obj_units": [
+    10.330136,
+    5.282638,
+    2.393628
+  ],
+  "extents_m": [
+    0.10330136,
+    0.052826380000000006,
+    0.02393628
+  ],
+  "cuboid_from_asset": [
+    [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "d2_branches": [
+    "identity",
+    "rot180_x",
+    "rot180_y",
+    "rot180_z"
+  ],
+  "counts": {
+    "v": 7200,
+    "vt": 8039,
+    "vn": 43185,
+    "f": 14395
+  },
+  "files": {
+    "libero_butter_visual.obj": {
+      "sha256": "740715e5e1c9cc0c00059c2a2928ee512f0718592d6b7f2257144fe9fa4b90e1",
+      "sha1": "78b417bb0d6dce7197fcabaf7900ce763169bdad"
+    },
+    "libero_butter_visual.mtl": {
+      "sha256": "ff20af8773aad284ea9020ef6271bb26b256d2e0c0cc830112cff8ccc16bcd29",
+      "sha1": "2e4e3a3cd24626dae44c4a81fc1262dff14ea4d6"
+    },
+    "texture_map.png": {
+      "sha256": "e344d473644d71b919484f6b93d52707ea4821fe05c14514d7cd6cc24f2486c2",
+      "sha1": "f96931e2dadb2af69b051d09f343fef73d6edf9d"
+    }
+  },
+  "source": {
+    "butter.obj": {
+      "path": "assets/libero_butter/butter.obj",
+      "sha256": "4d32a23384f059ee79cc6c9d4d18d2d12c171c13bd89aaa4829a332123a1bd4a"
+    },
+    "butter.mtl": {
+      "path": "assets/libero_butter/butter.mtl",
+      "sha256": "ff20af8773aad284ea9020ef6271bb26b256d2e0c0cc830112cff8ccc16bcd29"
+    },
+    "texture_map.png": {
+      "path": "assets/libero_butter/texture_map.png",
+      "sha256": "e344d473644d71b919484f6b93d52707ea4821fe05c14514d7cd6cc24f2486c2"
+    },
+    "butter.xml": {
+      "path": "assets/libero_butter/butter.xml",
+      "sha256": "2d0d3ffd627243007e8bd8106140f9b5abbf6115a30a59c21405e8c26ffb8aa9"
+    }
+  },
+  "source_provenance": "assets/libero_butter/restored_dependencies.json",
+  "scale_note": "XML 0.0075 is the simulator scale; 0.01 is the cm->m unit conversion of the OBJ comment; neither is a measured physical size"
+}
