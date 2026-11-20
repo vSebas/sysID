@@ -597,6 +597,9 @@ def load_throws(cfg):
             q=q/np.linalg.norm(q,axis=1,keepdims=True)
             rec=dict(name=name,index=int(spec["index"]),frames=frames,times=t-t[0],t_start=float(t[0]),positions=p,quaternions=q,
                 gaps=int(np.sum(np.diff(frames)>1)),rows=int(rows.sum()),role=str(spec.get("role","primary")),diagnostic=bool(spec.get("diagnostic",False)))
+            if "initial_linear_velocity_table" in d.files and not moving:   # optional (absent in every older NPZ): velocities of the first accepted row from a local fit, used as the start guess instead of finite differences
+                v0,w0=d["initial_linear_velocity_table"][rows][0],d["initial_angular_velocity_table"][rows][0]
+                if np.isfinite(v0).all() and np.isfinite(w0).all():rec.update(v0_fit=v0.astype(float),w0_fit=w0.astype(float))
             if moving:   # tray samples around the interval + gravity in the world (camera) frame; moving_plane: asset frame shifted to the interval's plane offset (z = 0 on the inner floor); moving_tray: UNshifted asset poses (the geometry carries the floor)
                 pad=float((cfg["support"].get("tray_sample_pad_s",0.6)));ta=d["capture_times_seconds"];m=d["tray_valid"].astype(bool)&(ta>=t[0]-pad)&(ta<=t[-1]+pad)
                 k=int(np.flatnonzero(d["interval_index"]==spec["index"])[0]);off=np.eye(4)
@@ -607,8 +610,10 @@ def load_throws(cfg):
     return out
 
 def initial_guess(throw):
-    """Observed first pose, world velocities by finite differences of the first two accepted rows. Starting point only."""
+    """Observed first pose, world velocities by finite differences of the first two accepted rows (or, when the NPZ provides them, the local-fit
+    velocities of the first accepted row: v0_fit / w0_fit). Starting point only."""
     t,p,q=throw["times"],throw["positions"],throw["quaternions"];dt=t[1]-t[0]
+    if "v0_fit" in throw:return dict(position=p[0].copy(),quaternion=q[0].copy(),linear_velocity=np.array(throw["v0_fit"],float),angular_velocity=np.array(throw["w0_fit"],float))
     v=(p[1]-p[0])/dt;R0,R1=Rotation.from_quat(q[0]),Rotation.from_quat(q[1]);w=(R1*R0.inv()).as_rotvec()/dt
     return dict(position=p[0].copy(),quaternion=q[0].copy(),linear_velocity=v,angular_velocity=w)
 
