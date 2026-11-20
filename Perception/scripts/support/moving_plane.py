@@ -13,6 +13,8 @@ which is the exact rigid-body Newton-Euler system rewritten for the relative twi
 d(Om)/dt = Al - w x Om; the simulator integrates I dw/dt = tau - w x I w and m (du/dt + w x u) = f). Contact forces depend on relative
 velocities only, so Coulomb friction is unchanged. Nothing here constrains the box to the tray: the tray track never uses the box.
 """
+import json,os
+from pathlib import Path
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.spatial.transform import Rotation,RotationSpline
@@ -71,6 +73,22 @@ def fit_rigid_relation(T_obs,T_ee,X0,weights=(0.005,0.02),f_scale=2.):
     fit=least_squares(res,x0,loss="soft_l1",f_scale=f_scale);d=D(fit.x)
     return T_of(fit.x[:3],fit.x[3:6]),T_of(fit.x[6:9],fit.x[9:]),np.linalg.norm(d[:,:3,3],axis=1),np.linalg.norm(Rotation.from_matrix(d[:,:3,:3]).as_rotvec(),axis=1)
 
+def fit_rigid_relation_multi(groups,X0,weights=(0.005,0.02),f_scale=2.):
+    """Several grasps of the same tray: one shared X = cam_from_base and one Y_k = ee_from_tray per group (T_obs_k, T_ee_k). Same residual and
+    robust loss as fit_rigid_relation. Returns X and the list of Y_k."""
+    from scipy.optimize import least_squares
+    groups=[(np.asarray(a,float),np.asarray(b,float)) for a,b in groups];Ti=[np.array([inv(T) for T in a]) for a,_ in groups]
+    Y0=[inv(X0@b[0])@a[0] for a,b in groups];x0=np.r_[Rotation.from_matrix(X0[:3,:3]).as_rotvec(),X0[:3,3]]
+    for Y in Y0:x0=np.r_[x0,Rotation.from_matrix(Y[:3,:3]).as_rotvec(),Y[:3,3]]
+    def res(x):
+        X=T_of(x[:3],x[3:6]);out=[]
+        for k,((a,b),ti) in enumerate(zip(groups,Ti)):
+            Y=T_of(x[6+6*k:9+6*k],x[9+6*k:12+6*k]);d=np.einsum("nij,njk->nik",ti@X,b@Y)
+            out+=[(d[:,:3,3]/weights[0]).ravel(),(Rotation.from_matrix(d[:,:3,:3]).as_rotvec()/weights[1]).ravel()]
+        return np.concatenate(out)
+    fit=least_squares(res,x0,loss="soft_l1",f_scale=f_scale);x=fit.x
+    return T_of(x[:3],x[3:6]),[T_of(x[6+6*k:9+6*k],x[9+6*k:12+6*k]) for k in range(len(groups))]
+
 def relation_residuals(T_obs,T_ee,X,Y):
     d=np.array([inv(To)@X@Te@Y for To,Te in zip(T_obs,T_ee)]);return np.linalg.norm(d[:,:3,3],axis=1),np.linalg.norm(Rotation.from_matrix(d[:,:3,:3]).as_rotvec(),axis=1)
 
@@ -116,13 +134,17 @@ def tray_to_world(r,Q,kin):
     """Relative poses (n,3) / (n,3,3) at kinematics samples kin -> world positions and rotations."""
     return kin["p"]+np.einsum("nij,nj->ni",kin["R"],r),np.einsum("nij,njk->nik",kin["R"],Q)
 
+def _cross3(a,b):
+    """Cross product of two (3,) float vectors; same component formulas as np.cross without its per-call overhead."""
+    return np.array([a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]])
+
 def fictitious_tau(mass,I,g_world,R,a0,omega,alpha,r,Q,u,w):
     """Body-frame generalised force [force, torque] making the relative motion in the tray frame equivalent to inertial Newton-Euler with
     gravity g_world (the simulator's own gravity must be zero). I = body inertia matrix about the COM in the body frame."""
     Om_t=R.T@omega;Al_t=R.T@alpha;vrel=Q@u
-    f_t=mass*(R.T@g_world-R.T@a0-2*np.cross(Om_t,vrel)-np.cross(Al_t,r)-np.cross(Om_t,np.cross(Om_t,r)))
+    f_t=mass*(R.T@g_world-R.T@a0-2*_cross3(Om_t,vrel)-_cross3(Al_t,r)-_cross3(Om_t,_cross3(Om_t,r)))
     Om=Q.T@Om_t;Al=Q.T@Al_t;wa=w+Om
-    tau=-I@Al+I@np.cross(w,Om)-np.cross(wa,I@wa)+np.cross(w,I@w)
+    tau=-I@Al+I@_cross3(w,Om)-_cross3(wa,I@wa)+_cross3(w,I@w)
     return np.r_[Q.T@f_t,tau]
 
 def box_inertia(mass,dims):
@@ -137,3 +159,83 @@ def rollout_relative(step_fn,q0,v0,tab,mass,I,g_world,dt,steps):
         tau=fictitious_tau(mass,I,g_world,tab["R"][k],tab["a0"][k],tab["omega"][k],tab["alpha"][k],q[:3],Q,v[:3],v[3:])
         q,v=step_fn(q,v,tau,dt);qs[k+1]=q;vs[k+1]=v
     return qs,vs
+
+# ----------------------------------------------------------------------------- tray collision geometry: convex parts in the native asset frame (support.kind moving_tray)
+# SIMPLE (Simple/include/simple/core/constraints-problem.hxx, "For the moment, we consider only one contact patch per collision pair. All the contact
+# points of the patch share the same normal.") keeps ONE contact patch per collision pair, so a single concave tray mesh cannot carry a floor and a
+# wall contact at the same time. The tray is therefore split into several CONVEX parts (CoACD approximate convex decomposition), each added as its
+# own static geometry with its own box-part collision pair; the whole tray is never convex-hulled (that would fill the cavity). Prep needs open3d +
+# coacd (host .venv); the runtime loader needs numpy, json and coal only. The parts share the fitted friction coefficient (floor and walls alike).
+TRAY_COLLISION_SCHEMA="tray_collision_convex_parts_v1"
+
+def parts_digest(d):
+    """SHA-256 over the source mesh hash and every part's vertices / triangles (canonical JSON): the identity of the collision geometry."""
+    import hashlib
+    return hashlib.sha256(json.dumps(dict(source_sha256=d["source"]["sha256"],parts=d["parts"]),sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+def read_collision_parts(path):
+    """Collision JSON -> dict (numpy / json only; no coal). Raises if the stored parts hash does not match the part data or the schema is unknown."""
+    d=json.loads(Path(path).read_text())
+    if d.get("schema")!=TRAY_COLLISION_SCHEMA:raise ValueError(f"{path}: unknown collision schema {d.get('schema')!r}")
+    if parts_digest(d)!=d["parts_sha256"]:raise ValueError(f"{path}: parts_sha256 does not match the part data (file edited?)")
+    return d
+
+def decompose_tray_mesh(mesh_path,out_path,coacd_settings):
+    """Prep only (never called during fitting): watertight asset mesh -> CoACD convex parts -> ONE JSON (native asset frame, metres) with the source
+    path + SHA-256, the CoACD version, every setting actually passed, the OpenMP thread count and each part's vertices and triangle faces. Every key of
+    coacd_settings must exist in the installed coacd.run_coacd signature (e.g. real_metric), otherwise this raises instead of silently dropping it."""
+    import hashlib,inspect,time
+    from importlib import metadata
+    import open3d as o3d   # before coacd: the reverse import order crashes on the host .venv
+    import coacd
+    mesh_path=Path(mesh_path);src=mesh_path.read_bytes();m=o3d.io.read_triangle_mesh(str(mesh_path));v=np.asarray(m.vertices,float);F=np.asarray(m.triangles,np.int32)
+    if not m.is_watertight():raise ValueError(f"{mesh_path}: not watertight; CoACD needs a closed mesh")
+    allowed=inspect.signature(coacd.run_coacd).parameters;bad=[k for k in coacd_settings if k not in allowed]
+    if bad:raise ValueError(f"coacd.run_coacd does not accept {bad}; installed parameters: {list(allowed)}")
+    settings={k:allowed[k].default for k in allowed if k!="mesh"};settings.update(coacd_settings)
+    t0=time.perf_counter();parts=coacd.run_coacd(coacd.Mesh(v,F),**coacd_settings);seconds=time.perf_counter()-t0
+    if len(parts)<2:raise ValueError(f"CoACD returned {len(parts)} part(s): a single convex part would be the filled cavity, not a tray")
+    vol=lambda P,T:float(abs(np.einsum("ij,ij->i",P[T[:,0]],np.cross(P[T[:,1]],P[T[:,2]])).sum())/6)
+    out_parts=[];stats=[]
+    for P,T in parts:
+        P=np.asarray(P,float);T=np.asarray(T,np.int64)
+        if T.min()<0 or T.max()>=len(P):raise ValueError("CoACD face index out of range")
+        out_parts.append(dict(vertices=P.tolist(),triangles=T.tolist()));stats.append(dict(vertices=int(len(P)),triangles=int(len(T)),volume_m3=vol(P,T),z_min=float(P[:,2].min()),z_max=float(P[:,2].max())))
+    try:version=metadata.version("coacd")
+    except metadata.PackageNotFoundError:version=getattr(coacd,"__version__",None)
+    d=dict(schema=TRAY_COLLISION_SCHEMA,frame="native asset frame of the source mesh (metres), i.e. the frame of tray_world_from_tray in the staged observations; no floor shift",
+        source=dict(mesh=str(mesh_path.resolve()),sha256=hashlib.sha256(src).hexdigest(),vertices=int(len(v)),triangles=int(len(F)),watertight=True,bbox_min=v.min(0).tolist(),bbox_max=v.max(0).tolist()),
+        coacd=dict(version=version,settings=settings,requested=dict(coacd_settings),omp_num_threads=os.environ.get("OMP_NUM_THREADS"),seconds=seconds,generated=time.strftime("%Y-%m-%dT%H:%M:%S")),
+        part_count=len(parts),part_stats=stats,total_part_volume_m3=float(sum(s["volume_m3"] for s in stats)),source_volume_m3=vol(v,F),
+        note="one coal.Convex per part, one static geometry and one box-part collision pair each (SIMPLE: one contact patch per pair); never the hull of the whole tray",parts=out_parts)
+    d["parts_sha256"]=parts_digest(d);out_path=Path(out_path);out_path.parent.mkdir(parents=True,exist_ok=True);out_path.write_text(json.dumps(d,separators=(",",":")));return d
+
+_CONVEX_CACHE={}
+
+def load_collision_parts(path):
+    """Cached per process (absolute path -> immutable coal.Convex shapes + metadata; the simulator that uses them is rebuilt per rollout and never cached).
+    Uses the installed coal API (StdVec_Vec3s / Transform3s in coal 3, the *3f names in hpp-fcl 2). No whole-mesh fallback."""
+    key=str(Path(path).resolve())
+    if key in _CONVEX_CACHE:return _CONVEX_CACHE[key]
+    import time,coal
+    t0=time.perf_counter();d=read_collision_parts(key);Vec=getattr(coal,"StdVec_Vec3s",None) or coal.StdVec_Vec3f;shapes=[]
+    for part in d["parts"]:
+        pts=Vec();tris=coal.StdVec_Triangle()
+        for p in part["vertices"]:pts.append(np.asarray(p,float))
+        for a,b,c in part["triangles"]:tris.append(coal.Triangle(int(a),int(b),int(c)))
+        shapes.append(coal.Convex(pts,tris))
+    _CONVEX_CACHE[key]=dict(shapes=shapes,path=key,sha256=d["parts_sha256"],source=d["source"]["mesh"],source_sha256=d["source"]["sha256"],count=len(shapes),
+        vertices=int(sum(len(p["vertices"]) for p in d["parts"])),source_z_min=float(d["source"]["bbox_min"][2]),load_seconds=time.perf_counter()-t0);return _CONVEX_CACHE[key]
+
+def tray_clearance(parts,r,Q,dims):
+    """Signed distance (m) between the box at the relative pose (r, Q) in the asset frame and the nearest convex part: negative = deepest penetration.
+    coal 3 reports penetration as negative distance. Also guards the box corners against starting below the tray underside; this is an initial-state admissibility check, not an added collision plane."""
+    import coal
+    Tf=getattr(coal,"Transform3s",None) or coal.Transform3f;box=coal.Box(*[float(x) for x in dims]);tb=Tf(np.asarray(Q,float),np.asarray(r,float));ti=Tf()
+    req=coal.DistanceRequest();res=coal.DistanceResult()
+    if hasattr(req,"enable_signed_distance"):req.enable_signed_distance=True
+    best=np.inf
+    for s in parts["shapes"]:res.clear();best=min(best,float(coal.distance(box,tb,s,ti,req,res)))
+    # Keep candidate corners from starting below the tray underside (a finite shell also has a nonphysical below-tray side).
+    if "source_z_min" in parts:best=min(best,float(box_corners(r,Q,dims)[:,2].min()-parts["source_z_min"]))
+    return best

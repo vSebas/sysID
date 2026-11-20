@@ -1,0 +1,282 @@
+# Synthetic sensitivity + uncertainty PILOT for the moving-tray friction estimator (scripts/support_sensitivity.py [config.yaml]).
+# Oracle setting: the exact world initial state is KNOWN and injected into every candidate (never fitted), the generating model is the native
+# SIMPLE moving_tray model itself (identity model), one shared true friction; only measurement / support-registration errors are injected.
+# Everything under error_model is a STRESS assumption inspired by the real box-vs-tray disagreement, NOT a calibrated measurement standard deviation.
+base_config: video_sysid.yaml           # sibling: box dimensions / ASSUMED mass, dt, observation weights, penetration tolerance, sysid_scripts (never modified here)
+base_support: full_video.run4.support   # moving_tray: fixed CoACD convex parts (floor + walls) + smoothing {window 9, order 3}; the same TrayKinematics serves truth and estimation
+expect: {dt: 0.001, observation_weights: {position_m: 0.005, rotation_rad: 0.05}, support_kind: moving_tray}   # refuses to run if the base assumptions changed
+output: ../results/support_sensitivity  # ONE folder: config.yaml, truth.npz, results.json (incremental, resumable), summary.json, sensitivity.png, coverage.png
+workers: auto                           # auto = min(usable CPUs - 2, 10); parallel over independent jobs only (SIMPLE stepping stays single-threaded, BLAS pinned to 1)
+seed: 0                                 # SeedSequence root of every injected-noise draw (data seeds); the optimizer seed is fit.seed below
+true_friction: 0.25                     # shared generating friction; NEVER inserted into the optimizer candidates (its cost is a diagnostic evaluated outside the budget)
+friction: {initial: 0.4, bounds: [0.05, 0.65]}
+rate_hz: 15
+observed_poses: 19                      # t = 0 .. 1.2 s
+tray_sample_range: [-5, 24]             # support samples arange(-5, 24) / rate_hz: 0.333 s pad on both sides (clock shifts up to ~3 sigma stay inside the pad)
+sway: {amplitude_m: 0.01, period_s: 1.6}   # tray origin p_x(t) = amplitude sin(2 pi t / period), other coordinates 0
+motions:
+  tilt:     {amplitude_deg: 20, period_s: 2.4}   # gentle: weak friction information (preflight: mu 0.1 vs 0.4 predictions only 3-5 mm apart); kept as weak-excitation control, NOT tuned
+  reversal: {amplitude_deg: 25, period_s: 1.2}   # R(t) = Rx(A sin(2 pi t / period))
+initial_state:                          # known LOCAL (tray-frame) start, converted to the world with kin.at(0) of the NOMINAL support; initial condition only, never a trajectory correction
+  yaw_deg: 135                          # box yaw about the tray z (xy [0, 0]: floor footprint free; yaw 15 would touch the lip)
+  xy_m: [0.0, 0.0]
+  z_bisection_m: [0.004, 0.055]         # z by bisection to signed tray_clearance = clearance_m against the fixed convex parts
+  bisection_steps: 25
+  clearance_m: 1.0e-4
+  relative_velocity_m_s: [0.02, 0.0, 0.0]        # tray-frame relative COM velocity
+  relative_angular_velocity_rad_s: [0.0, 0.0, 0.0]
+error_model:                            # per record; box: iid per pose; tray: RELATIVE registration errors of the tray track only (never a common change of reference frame, never iid framewise tray jitter)
+  box_position_m: 0.005                 # positions iid N(0, 5 mm)
+  box_rotation_deg: 3                   # orientations Exp(N(0, 3 deg)) * R_true (world-left)
+  tray_translation_m: 0.003             # one world translation offset N(0, 3 mm) per record
+  tray_rotation_deg: 2                  # one world orientation offset Exp(N(0, 2 deg)) per record, about the tray's own origin
+  tray_drift_translation_m: 0.003       # linear drift from 0 at t = 0 to N(0, 3 mm) at t = 1.2 s (phase clipped to [0, 1] outside the observation span)
+  tray_drift_rotation_deg: 1            # same for the orientation offset (1 deg)
+  tray_clock_s: 0.033                   # clock offset: support time labels shifted by -delta, so P_obs(t)=P_true(t+delta); padded poses retained (no sample dropping)
+scenarios:                              # active error components; realizations are PAIRED across scenarios (draw k shares its box noise / tray offsets wherever the component is active)
+  clean: []
+  box_noise: [box]
+  tray_translation: [box, translation]
+  tray_rotation: [box, rotation]
+  tray_drift: [box, drift]
+  tray_timing: [box, timing]
+  combined: [box, translation, rotation, drift, timing]
+draws_per_scenario: 4                   # per motion and scenario (clean: clean_draws)
+clean_draws: 1
+fit:                                    # scalar CEM over friction alone (global_indices [0]: sampled over the whole range; friction.initial is only the first evaluated candidate)
+  optimizer: cem
+  max_evaluations: 64
+  strict_budget: true
+  seed: 0                               # primary optimizer seed of EVERY fit (sensitivity, point estimates, bootstrap refits); only seed_control varies it
+  cem: {population_size: 16, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+coverage:                               # pilot: ONE motion, combined error model, parametric plug-in bootstrap centred on the point prediction (observed tray as plug-in latent support, known state)
+  motion: reversal
+  outer_datasets: 6                     # independent outer datasets; each: point fit + bootstrap_replicates paired refits per protocol (serial inside the job)
+  bootstrap_replicates: 12              # coarse tails: a nominal 90 % interval from 12 replicates is a pilot, not a calibration claim
+  level: 0.90
+seed_control: {seeds: [0, 1, 2], motion: reversal, draw: 0}   # same-data optimizer-seed controls on ONE fixed combined dataset (= sensitivity reversal/combined draw 0): search variability vs measurement variability
+joint:                                  # mode `joint` (scripts/support_sensitivity.py [config] joint): JOINT latent tray + object-initial-state pilot on the SAME truth / paired realizations -> <output>/joint (default-mode files untouched)
+  output: joint                         # child folder: config.yaml (snapshot + joint_resolved), truth.npz, results.json (resumable), summary.json, joint.png
+  motion: reversal
+  scenarios: [clean, combined]          # names from `scenarios` above; each job uses the paired realization sensitivity/<motion>/<scenario>/<draw> of the default mode
+  draw: 0
+  stages: [friction_only, object_state, object_and_tray]   # friction_only = the old ORACLE control (exact known state injected, measured support fixed, scalar CEM from `fit`), labelled as such, not an estimator
+  methods: [cem, eki]                   # object_state (mu + 12) and object_and_tray (mu + 12 + 13) each with both methods: 2 stages x 2 methods x 2 scenarios = 8 joint fits + 2 scalar controls
+  workers: 10                           # one independent fit per worker (BLAS pinned to 1); auto = min(usable CPUs - 2, 10)
+  initial_state_bounds:                 # EXPLICIT copy of video_sysid.yaml initial_state (the real layout bounds around the observed first pose / finite-difference velocities); no synthetic knowledge
+    position_m: 0.02
+    rotation_rad: 0.2
+    linear_velocity_m_s: 1.0
+    angular_velocity_rad_s: 12.0
+  min_start_clearance_m: 1.0e-4         # observed start penetrating the measured support -> minimal UP lift along the measured tray normal (bisection inside position_m) before the fit; recorded; never widens a tolerance
+  tray_uncertainty:                     # video_sysid tray_uncertainty of the object_and_tray stage: 6 rigid bias + 1 clock + 6 drift shared parameters, zero-centred priors whitened by sigma
+    sigma: error_model                  # sigmas = the combined error-model magnitudes above (3 mm, 2 deg, 33 ms, 3 mm, 1 deg) in m / rad / s, or an explicit {translation_m, rotation_rad, clock_s, drift_translation_m, drift_rotation_rad}
+    drift: {reference_time_s: 0.0, drift_duration_s: 1.2}   # must equal the generator's phase convention (clip(t_obs / 1.2 s)); checked
+    bound_sigmas: 3
+  fit:                                  # same budget / population / seed for both methods and both joint stages (26 parameters at most: ensemble 48 > 26)
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 48, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}
+  bootstrap:                            # OPTIONAL latent parametric bootstrap of the object_and_tray fits (centre = the joint fit's latent support + latent box prediction, errors re-injected, ALL parameters refitted); off until root reviews the point fits
+    enabled: false
+    replicates: 8
+    level: 0.90
+    start: observed                     # observed = the replicate's own observations seed the refit (full procedure replicated); warm = fitted latent state re-expressed against the replicate's first observed pose, zero corrections
+confirmation:                           # mode `confirmation` (scripts/support_sensitivity.py [config] confirmation): PAIRED comparison of three optimizers on the SAME full object_and_tray objective -> <output>/confirmation (joint folder untouched)
+  output: confirmation                  # child folder (five files): config.yaml (snapshot + confirmation_resolved), truth.npz, results.json (resumable, per finished job), summary.json, comparison.png
+  scenario: combined                    # every case = the paired realization sensitivity/<motion>/combined/<draw> of the default mode (rng key ("sens", motion_index, draw))
+  cases: {tilt: [0, 1, 2], reversal: [0, 1, 2]}   # motion -> draws at optimizer seed fit.seed: the 6 data cases of the paired comparison
+  seed_control: {motion: reversal, draw: 0, optimizer_seed: 1}   # ONE extra same-data search control (same dataset as reversal draw 0, other optimizer seed); reported separately, never added to the 6-case sample
+  variants: [cem, eki, alternating_eki] # joint CEM, joint adaptive EKI, alternating (block-coordinate) EKI: 3 x 7 = 21 fits, mu + 12 initial-state + 13 shared tray coordinates each (joint.initial_state_bounds / tray_uncertainty / min_start_clearance_m), observed start, same priors, 768 evaluations
+  workers: 10                           # independent fits in parallel (BLAS pinned to 1, no nested pools); auto = min(usable CPUs - 2, 10)
+  fit:
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}   # dimension-aware CEM rule (design rule, not tuned on truth): ceil(128 x 0.25) = 32 elites > 26 parameters; the pilot's 48 (12 elites) gave a rank-deficient covariance
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}   # unchanged pilot recipe (48 > 26)
+  cem_population_rule: "elite count ceil(population_size x elite_fraction) must exceed the parameter dimension; population = smallest multiple of 64 that satisfies it (26 parameters -> 128, 32 elites); the pilot's 48 is legacy context only"
+  alternating:                          # alternating_eki: one charged start evaluation, then `cycles` x `order` EKI block fits (state = indices 1:13, shared = [0] + 13:26) on the SAME full objective (constant prior entries kept); the other coordinates stay at the incumbent;
+    cycles: 3                           #   the remaining 767 evaluations are split as evenly as possible over the 6 block fits, the incumbent enters every block, only feasible strictly improving full-objective results are accepted; cycles 3 is a pilot choice, not tuned
+    order: [state, shared]
+  reuse:                                # prior joint-mode fits (joint/combined/object_and_tray/<method>) may be reused ONLY for the identical case (reversal draw 0 seed 0, schedule joint) after snapshot-settings, identity, start-vector and native residual-replay checks; on any mismatch the fit is run afresh and the reason recorded
+    enabled: true
+    source: joint                       # child folder of `output` holding the joint pilot (read only, never rewritten)
+    cost_tolerance: 1.0e-6              # relative tolerance of the replayed total / data / prior costs
+    start_tolerance: 1.0e-9             # absolute tolerance between the saved start vector and the confirmation's own observed start
+  bootstrap: {enabled: false}           # fixed off for this comparison
+# ----------------------------------------------------------------------------- follow-up modes (2026-11-14; scripts/support_sensitivity.py [config] <mode>); each writes its own child folder, existing folders are never touched
+latent_start:                           # step 1: the confirmation design with every candidate START judged by a SEPARATE latent-start tolerance (video_sysid.start_tolerance) instead of the legacy 8 mm measured-pose allowance
+  output: latent_start                  # child folder: config.yaml (snapshot + latent_start_resolved), truth.npz, results.json (clearance_checks + one atomic entry per fit, resumable), summary.json, comparison.png
+  latent_start_penetration_tolerance_m: 2.5e-4   # EXPERIMENTAL near-physical admissibility of an ESTIMATED start on its own (corrected) support (32x below the legacy 8 mm measured-pose allowance); shared by correction_model /
+                                        #   latent_bootstrap / real_transfer unless they set their own. NOT 1e-6: the native clearance checks (smoke 2026-11-14, recorded in summary.clearance_checks) show SIMPLE itself lets a box
+                                        #   released 0.1 mm above the static floor rest 0.167 mm INSIDE it and the clean truth rollouts reach -0.201 mm, so 1e-6 would reject the simulator's own resting / sliding states.
+                                        #   Rule fixed before any fit: >= 1.2 x the deepest simulator penetration (0.201 mm) rounded upward to 0.25 mm = 2.5e-4; the checks run again at every launch and flag any mismatch; never widened from a fit outcome.
+  scenario: combined
+  cases: {tilt: [0, 1, 2], reversal: [0, 1, 2]}   # the 6 paired combined-error datasets of the confirmation (rng key ("sens", motion_index, draw)) at optimizer seed fit.seed; no seed control
+  variants: [eki, cem]                  # joint adaptive EKI 48 and joint CEM 128 (dimension-aware rule, 32 elites > 26 parameters): 12 fits x 768 evaluations; observed starts, truth post hoc only
+  workers: 10                           # independent fits in parallel (BLAS pinned to 1, no nested pools); auto = min(usable CPUs - 2, 10)
+  fit:
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}
+  clearance_checks: {settle_s: 0.5, sample_dt_s: 0.01, rest_window_s: 0.2, floor_probe_depths_m: [1.0e-5, 1.0e-4, 1.0e-3], wall_probe_step_m: 0.001, wall_probe_max_m: 0.3, wall_depth_m: 1.0e-3}   # native diagnostics before the fits: static rest (box released at the truth's local start on a static tray), truth rollouts, floor / wall probes (sub-mm negatives = uneven convex floor parts; a wall = clearance below wall_depth_m)
+  reuse: {enabled: false}               # the confirmation fits were produced under the legacy allowance (another objective): never reused here
+correction_model:                       # step 2: full 13-parameter tray correction vs rigid 6 + clock (no drift) on the SAME combined draw of both motions (drift present in the data: the 7-parameter model is intentionally misspecified)
+  output: correction_model              # child folder: config.yaml, truth.npz, results.json (fits, then profile points), summary.json, models.png
+  scenario: combined
+  draw: 0                               # tilt draw 0 and reversal draw 0 (paired realizations of the default mode); the full13 fits equal latent_start's and are reused only after signature + start + native replay checks
+  motions: [tilt, reversal]
+  models:
+    full13: {drift: true}               # rigid bias 6 + clock + linear drift 6 (the generator's structure)
+    rigid_clock7: {drift: false}        # alignment + clock only: the low-dimensional correction a real tray track should get; drift only if independently supported
+  methods: [eki, cem]                   # EKI primary, CEM control; same recipes / budget / seed as latent_start
+  fit:
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}
+  profile:                              # small friction profiles: LOCAL UPPER BOUNDS of the profile objective at fixed friction (nuisance re-optimized), not confidence intervals
+    points: 5
+    grid: bounds                        # 5 equally spaced values over the EXISTING friction bounds [0.05, 0.65] (bounds = inclusive ends; interior = excludes them); not placed on the truth
+    method: eki                         # profile points start from this method's joint fit (its nuisance coordinates) and re-optimize the 25 / 19 nuisance coordinates with profile.fit
+    start: fitted                       # fitted = the joint fit's nuisance coordinates (estimator output); observed = the observed start
+    fit: {max_evaluations: 768, strict_budget: true, seed: 0, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: []}}
+  workers: 10
+  reuse: {enabled: true, source: latent_start, cost_tolerance: 1.0e-6, start_tolerance: 1.0e-9}   # signature-equal fits of the latent_start child (full13, draw 0, same recipe / tolerance) are reused after start-vector + native replay checks
+latent_bootstrap:                       # step 4: joint latent parametric bootstrap PILOT: replicates generated at the FITTED latent box trajectory and FITTED latent support (never the truth), ALL parameters refitted
+  output: latent_bootstrap              # child folder: config.yaml, truth.npz, results.json (point fits + controls, then replicates), summary.json, coverage.png
+  motion: reversal
+  scenario: combined                    # error components of the outer datasets AND of the replicates
+  outer_datasets: 6                     # rng stream ("lboot", k): a NEW stream, never the stopped oracle coverage study
+  replicates: 20
+  level: 0.90
+  drift: true                           # full 13-parameter correction (the generator has drift)
+  point: {method: eki}                  # adaptive EKI 48 point fit per outer dataset = the generating centre of its replicates
+  controls: [cem]                       # CEM 128 point fit on the same outer datasets: same-data point control (no bootstrap, part of no interval)
+  replicate_method: eki
+  start: observed                       # every replicate is refitted from ITS OWN observations (first pose, finite differences, zero correction, minimal lift); warm = fitted centre re-expressed against the replicate's first pose
+  error_generator: truncated            # chosen BEFORE any outcome: every re-injected tray component is redrawn until inside +- bound_sigmas (the prior stays Gaussian); gaussian = the unbounded legacy generator (tail probability reported)
+  fit:
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}
+  workers: 10
+real_transfer:                          # step 3: REAL run4 sliding motions (video_sysid support_models.run4_tray_geometry.fit: staged observations.npz + convex tray parts), joint latent fits + frozen-correction prefix transfers
+  output: ../results/video_sysid/run4_tray_geometry/latent_transfer   # relative to this file: config.yaml, results.json (fits, then transfers), summary.json, transfer.png; the comparison / validation folders are read only
+  base_config: video_sysid.yaml
+  profile: run4_tray_geometry
+  motions: [slide_1, slide_2]           # the two accepted sliding intervals (slide_2 loaded with the profile's diagnostic flag bypass, exactly as the geometry comparison did); no whole-video fit here
+  models:
+    corrected: {tray_correction: true}  # mu + 12 states + shared rigid bias 6 + clock (7): low-dimensional alignment + clock; drift is NOT fitted on real data (not independently supported)
+    baseline: {tray_correction: false}  # mu + 12 states, measured support treated as exact; same data residual
+  methods: [eki, cem]
+  tray_uncertainty:                     # ASSUMED prior widths, not measured accuracies: the staged robot-rigid vs image relation residual medians of run4 (3.2 mm / 1.9 deg, results/video_sysid/run4_tray/summary.json) rounded; clock = half a 15 Hz frame
+    sigma: {translation_m: 0.003, rotation_rad: 0.035, clock_s: 0.033}
+    drift: {enabled: false}
+    bound_sigmas: 3
+  min_start_clearance_m: 1.0e-4         # minimal seed lift of the OBSERVED start along the measured tray normal (as in the synthetic modes); the prefix start of a transfer is lifted against the frozen corrected support
+  fit:                                  # 20 (corrected) / 13 (baseline) parameters: CEM 32 elites > 20, EKI 48 > 20
+    max_evaluations: 768
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 128, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}
+  transfer:
+    prefix_rows: 6                      # declared before full fits: six target poses constrain the 12-state; later rows held out. The target's first accepted rows that fit its 12-state (as cross_validation.prefix_rows); every later row is forecast once and scored, never optimized on
+    state_fit: {optimizer: eki, max_evaluations: 600, strict_budget: true, seeds: [0, 1], eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: []}}   # friction and the shared correction frozen (injected), best admissible prefix cost over the seeds
+  workers: 10
+  reuse: {enabled: false}
+# ----------------------------------------------------------------------------- focused improvement pass (2026-11-14; scripts/focused_improvement.py [config] <mode>): child folders under ../results/focused_improvement; every existing result folder is read only
+# start_feasibility (optional in EVERY mode section above, default enabled: false = the original lift-only seeding, replayable): when the observed start's minimal lift along the tray normal fails, support_sensitivity.feasible_start
+#   searches the latent pose (+ the shared bias + clock when tray: true) for the smallest whitened displacement that reaches a clearance >= min_start_clearance_m (then 0, then -tolerance) inside the unchanged bounds;
+#   observations, velocity seeds, bounds and tolerance are untouched; every search is reported (constraint evaluations, achieved level, displacement, active bounds); 'not found' never means 'none exists'.
+init_robustness:                        # step 1 follow-up: replay of EVERY stored latent_bootstrap start (legacy seeding must reproduce the stored start vectors / failure messages), the bounded feasibility-only search for the 11 failing ones, EKI first-ensemble admissibility; a few declared fits
+  output: ../results/focused_improvement/init_robustness
+  source: latent_bootstrap              # child folder of `output` (support_sensitivity) with the stored run (results.json / config.yaml read only; its snapshot numerics must equal the current latent_bootstrap settings)
+  start_feasibility: {enabled: true, tray: true, cobyla: true, max_evaluations: 300, multistart: 3, directional_steps: 8, bisection_steps: 20, rhobeg: 1.0}   # pose + shared bias + clock; directional bisections then COBYLA from the seed and the 3 best directional candidates
+  ensemble_check: {enabled: true, project: true}   # the EKI first ensemble (48, initial_std 0.08, seed 0) by clearance queries only; project = how many rejected members a directional projection could make admissible (a reported alternative, never applied to a fit)
+  fits:                                 # declared BEFORE any outcome: paired point fits of the failed outer dataset + two replicate refits from searched starts (latent_bootstrap recipes, 768 evaluations, seed 0); the stored run is not rerun
+    - latent_bootstrap/outer01/point/eki
+    - latent_bootstrap/outer01/point/cem
+    - latent_bootstrap/outer00/replicate14
+    - latent_bootstrap/outer02/replicate12
+  workers: 10
+tray_diagnostics:                       # step 2: independent review of the run4 tray support from the tray image track + robot trajectory ONLY (no box pose, no friction fit); one JSON + one figure with the SHA-256 of every input
+  output: ../results/focused_improvement/tray_diagnostics
+  support_model: run4_tray              # video_sysid.yaml support_models.<name>: staged observations.npz (image + robot-rigid tracks, relation residuals, held mask) and summary.json (robot clock fit)
+  full_video: run4                      # video_sysid.yaml full_video.<name>: the hybrid tray_input policy (stationary anchors / robot span / quintic ramps) evaluated on the raw tray track
+  lag_scan: {range_s: [-0.2, 0.2], step_s: 0.0033333333}   # tray-only clock offset scan: the robot spline at t + lag against the image samples (the assumed clock prior sigma is 33 ms)
+  spike_factor: 3.0                     # a derivative sample above spike_factor x the held-interior median counts as a spike
+  held_interior_margin_frames: 20
+  real_transfer: ../results/video_sysid/run4_tray_geometry/latent_transfer   # stored step-3 fits / transfers (read only): training vs held-out review of the corrected fits
+  correction_model: correction_model    # stored step-2 child of `output` (read only): friction profile review (local upper bounds, search gaps)
+pooled_prefix:                          # step 3: shared friction over the two accepted run4 sliding motions, declared training prefixes, held-out suffixes of BOTH motions; single-motion controls on the same prefixes; EKI primary, CEM pooled control
+  output: ../results/focused_improvement/pooled_prefix
+  base_config: video_sysid.yaml
+  profile: run4_tray_geometry           # support_models.<profile>.fit: staged observations.npz + 128 convex tray parts (unshifted asset frame), slide_2 with the profile's diagnostic flag bypass as before
+  motions: [slide_1, slide_2]
+  models:
+    baseline: {tray_correction: false}  # PRIMARY: the measured robot-rigid support treated as exact (the stored real_transfer corrections did not improve held-out forecasts)
+    corrected: {tray_correction: true}  # optional comparison: ONE shared rigid bias 6 + clock (7 parameters) for both motions, justified only because both lie inside the single held window of one grasp (verified from the staged tray data); no drift; one prior block
+  tray_uncertainty:
+    sigma: {translation_m: 0.003, rotation_rad: 0.035, clock_s: 0.033}   # ASSUMED prior widths (as real_transfer), not measured accuracies
+    drift: {enabled: false}
+    bound_sigmas: 3
+  training: {training_fraction: 0.6, min_prefix_rows: 6, airborne_clearance_m: 0.002, clearance_stride_steps: 10}   # prefix = max(6, floor(0.6 x rows)) of EACH motion (slide_1 25 -> 15 rows, slide_2 30 -> 18); every later row is held out; airborne = box-tray clearance above 2 mm along the forecast
+  fits:                                 # declared design: EKI singles (2 motions x 2 models) + EKI pooled (2 models) + CEM pooled control (2 models) = 8 fits
+    - {scope: single, method: eki}
+    - {scope: pooled, method: eki}
+    - {scope: pooled, method: cem}
+  fit:
+    max_evaluations: 768                # declared before any outcome, the same for every fit; a pooled evaluation rolls out both motions (compute is reported as rollouts, not compared as latency)
+    strict_budget: true
+    seed: 0
+    cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}   # population_size is REPLACED per job by the dimension rule (cem_population_base): pooled corrected 32 parameters -> 192 (48 elites), pooled baseline 25 -> 128 (32 elites)
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}   # 48 > 32 parameters
+  cem_population_base: 64               # smallest multiple of this whose elite count ceil(pop x elite_fraction) exceeds the job's parameter count
+  min_start_clearance_m: 1.0e-4
+  start_feasibility: {enabled: true}    # only if a prefix start's minimal lift fails (the stored real starts lifted fine: slide_1 +0.52 mm, slide_2 -2.70 mm -> 3.18 mm lift)
+  workers: 10
+eki_feasible:                           # constrained-EKI repeat of the pooled_prefix EKI fits (scripts/focused_improvement.py eki_feasible): the SAME protocol re-declared explicitly below and checked against the stored snapshot of `source`
+  output: ../results/focused_improvement/eki_feasible
+  source: ../results/focused_improvement/pooled_prefix   # stored legacy run (read only): its 6 EKI fits + 2 CEM controls enter the comparison after snapshot / data / bounds / start-vector matching; nothing there is rerun or rewritten
+  base_config: video_sysid.yaml
+  profile: run4_tray_geometry
+  motions: [slide_1, slide_2]
+  models:
+    baseline: {tray_correction: false}
+    corrected: {tray_correction: true}
+  tray_uncertainty:
+    sigma: {translation_m: 0.003, rotation_rad: 0.035, clock_s: 0.033}
+    drift: {enabled: false}
+    bound_sigmas: 3
+  training: {training_fraction: 0.6, min_prefix_rows: 6, airborne_clearance_m: 0.002, clearance_stride_steps: 10}   # slide_1 15 / slide_2 18 training rows, suffixes 10 / 12 held out (as stored)
+  min_start_clearance_m: 1.0e-4         # same seed lift as stored (slide_2 prefix start lifted 3.18 mm along the measured tray normal)
+  start_feasibility: {enabled: true}    # as stored (never invoked: both prefix starts lift fine); the resolved block must equal the stored snapshot's
+  fits:                                 # eki only: singles (2 motions x 2 models) + pooled (2 models) = 6 constrained fits at fit.seed; CEM controls are read from `source`
+    - {scope: single, method: eki}
+    - {scope: pooled, method: eki}
+  extra_seeds: {pooled/corrected: [1]}  # ONE more optimizer seed on the stored collapse case (pooled corrected, seed 0: all members rejected from iteration 8, 105 unique evaluations)
+  fit:
+    max_evaluations: 768                # unchanged budget (unique residual evaluations); feasibility queries are counted and timed separately, never charged to it
+    strict_budget: true
+    seed: 0
+    eki:
+      ensemble_size: 48
+      initial_std: 0.08
+      step: 1.0
+      adaptive: true
+      global_indices: [0]
+      constrained:                      # constrained-EKI numerics (optimizer_extensions.constrained_eki); the feasibility query itself is a runtime callback built by support_sensitivity.feasibility_callback
+        initial_attempts: 40            # at most 40 x 48 re-draws from the SAME proposal to replace infeasible / rollout-rejected first-ensemble members (fewer feasible members = explicit failure, no best-member padding)
+        backtrack_halvings: 6           # per member: the EKI proposal is halved toward the member's previous feasible point at most 6 times (down to 1/64) before the member is held
+        max_feasibility_queries: 30000  # hard cap on clearance queries per fit (explicit stop with reason)
+  workers: 10

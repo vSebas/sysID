@@ -1,0 +1,65 @@
+diff --git a/learning/training/predict_pose_refine.py b/learning/training/predict_pose_refine.py
+index fabb888..008276b 100644
+--- a/learning/training/predict_pose_refine.py
++++ b/learning/training/predict_pose_refine.py
+@@ -144,6 +144,7 @@ class PoseRefinePredictor:
+     logging.info("init done")
+     self.last_trans_update = None
+     self.last_rot_update = None
++    self.max_batch = None  # optional: refine at most this many hypotheses at a time to bound GPU memory; None = all at once (upstream)
+ 
+ 
+   @torch.inference_mode()
+@@ -152,6 +153,10 @@ class PoseRefinePredictor:
+     @rgb: np array (H,W,3)
+     @ob_in_cams: np array (N,4,4)
+     '''
++    if self.max_batch and len(ob_in_cams)>self.max_batch and not get_vis:
++      # Every hypothesis is cropped, rendered and refined on its own, so chunks run the same per-pose computation
++      chunks = [self.predict(rgb, depth, K, ob_in_cams[b:b+self.max_batch], xyz_map, normal_map=normal_map, mesh=mesh, mesh_tensors=mesh_tensors, glctx=glctx, mesh_diameter=mesh_diameter, iteration=iteration)[0] for b in range(0, len(ob_in_cams), self.max_batch)]
++      return torch.cat(chunks, dim=0), None
+     torch.set_default_tensor_type('torch.cuda.FloatTensor')
+     logging.info(f'ob_in_cams:{ob_in_cams.shape}')
+     tf_to_center = np.eye(4)
+diff --git a/learning/training/predict_score.py b/learning/training/predict_score.py
+index 6e15f62..4697ff5 100644
+--- a/learning/training/predict_score.py
++++ b/learning/training/predict_score.py
+@@ -155,6 +155,7 @@ class ScorePredictor:
+ 
+     self.model.cuda().eval()
+     logging.info("init done")
++    self.max_batch = None  # optional: crop and encode at most this many hypotheses at a time to bound GPU memory; None = all at once (upstream)
+ 
+ 
+   @torch.inference_mode()
+@@ -177,7 +178,15 @@ class ScorePredictor:
+     rgb = torch.as_tensor(rgb, device='cuda', dtype=torch.float)
+     depth = torch.as_tensor(depth, device='cuda', dtype=torch.float)
+ 
+-    pose_data = make_crop_data_batch(self.cfg.input_resize, ob_in_cams, mesh, rgb, depth, K, crop_ratio=self.cfg['crop_ratio'], glctx=glctx, mesh_tensors=mesh_tensors, dataset=self.dataset, cfg=self.cfg, mesh_diameter=mesh_diameter)
++    n = self.max_batch or len(ob_in_cams)  # crops are made per hypothesis, so chunks concatenate to the same batch
++    parts = [make_crop_data_batch(self.cfg.input_resize, ob_in_cams[b:b+n], mesh, rgb, depth, K, crop_ratio=self.cfg['crop_ratio'], glctx=glctx, mesh_tensors=mesh_tensors, dataset=self.dataset, cfg=self.cfg, mesh_diameter=mesh_diameter) for b in range(0, len(ob_in_cams), n)]
++    pose_data = parts[0]
++    if len(parts)>1:
++      pose_data = BatchPoseData()
++      for k in parts[0].__dict__:
++        if parts[0].__dict__[k] is not None:
++          pose_data.__dict__[k] = torch.cat([p.__dict__[k] for p in parts], dim=0)
++    del parts
+ 
+     def find_best_among_pairs(pose_data:BatchPoseData):
+       logging.info(f'pose_data.rgbAs.shape[0]: {pose_data.rgbAs.shape[0]}')
+@@ -191,7 +200,11 @@ class ScorePredictor:
+           A = torch.cat([A, pose_data.normalAs.cuda().float()], dim=1)
+           B = torch.cat([B, pose_data.normalBs.cuda().float()], dim=1)
+         with torch.cuda.amp.autocast(enabled=self.amp):
+-          output = self.model(A, B, L=len(A))
++          if self.max_batch and len(A)>self.max_batch:  # = self.model(A, B, L=len(A)): per-pair features in chunks, cross-attention still over all hypotheses at once
++            feats = torch.cat([self.model.extract_feat(A[i:i+self.max_batch], B[i:i+self.max_batch]) for i in range(0, len(A), self.max_batch)], dim=0)[None]
++            output = {'score_logit': self.model.linear(self.model.att_cross(feats, feats, feats)[0]).reshape(1, len(A))}
++          else:
++            output = self.model(A, B, L=len(A))
+         scores_cur = output["score_logit"].float().reshape(-1)
+         ids.append(scores_cur.argmax()+b)
+         scores.append(scores_cur)

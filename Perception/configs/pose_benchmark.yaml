@@ -348,6 +348,50 @@ clips:
     review_provenance: "No root review yet (2026-11-10): intervals below come from the robot gripper flag and EE height, not from an image review."
     tracking_review: {status: pending_review_tray_track, reason: "Tray track for the moving-plane support model; eligibility of box observations is decided in video_sysid (support tray mode) from this track, the box track and the mesh floor/wall geometry.",
       intervals: [{name: rest_and_grasp, start: 0, end: 295, status: tray_on_table, reason: "tray resting on the table, hand approaches and closes (~284); not a moving-plane interval"}, {name: held, start: 295, end: 720, status: tray_held_candidate, reason: "tray lifted and moved by the robot; candidate interval, subject to wall/clip checks"}, {name: set_down, start: 720, end: 807, status: tray_on_table, reason: "tray lowered onto the table and released (~751)"}]}
+  - name: run1_tray_full
+    run: run1
+    object: white_dustpan
+    support: robot_held_tray
+    start: 0
+    end: 1677
+    note: >-
+      Tray (dustpan) 6-D track for the run1 moving-plane support model, same recipe as run4_tray_full: seeded once at the rest frame 0 by a two-view
+      silhouette fit of the asset mesh (SAM2 box-prompt masks, butter box region ignored), region-only M3T top+side, no re-initialisation. The robot
+      grasps the handle several times (gripper width closed from ~285 briefly, ~360-457, ~525-648 and ~765-1462; a closed-on-nothing attempt at 195-240);
+      each grasp is a separate held window with its own rigid hand-tray relation in video_sysid (support_models.run1_tray).
+    baselines: []
+    image_initializations:
+      - name: tray_rest_silhouette
+        dimensions_m: [0.2340, 0.2120, 0.0369]
+        source: "6-DOF two-view silhouette fit (yaw grid + Powell over yaw/xy/height/tilt) of the 30k-triangle asset mesh to SAM2 box-prompt masks at the rest frame 0, 2026-11-11 (/tmp/sia_r12tape/tray_seed_fit.py, same method as run4); the run11 table plane only seeded the search; the butter box region (its M3T pose at frame 0) is ignored in the IoU; image fit, not physics state and not independent accuracy"
+        poses:
+          - {top_frame: 0, rois: [145, 140, 310, 305], side_roi: [295, 385, 445, 458], silhouette_iou: [0.8177, 0.8036], tilt_from_run11_table_normal_deg: 9.93, height_offset_from_run11_table_plane_m: 0.0091,
+             top_from_object: [[-0.3628091913, 0.8861164463, 0.2883871256, -0.1423913261], [0.6579350017, 0.4627431119, -0.5941299066, 0.0156455983], [-0.6599174374, -0.025815807, -0.7508944799, 0.798660857], [0.0, 0.0, 0.0, 1.0]]}
+    review_provenance: "No root review (2026-11-11): held windows below come from the robot gripper width / EE height, not from an image review."
+    tracking_review: {status: pending_review_tray_track, reason: "Tray track for the run1 moving-plane support model; eligibility of box observations is decided in video_sysid (support tray mode) from this track, the box track and the mesh floor/wall geometry.",
+      intervals: [{name: rest_and_attempts, start: 0, end: 360, status: tray_on_table, reason: "tray resting, failed close at 195-240 and a brief lift ~285-315; not a moving-plane interval"}, {name: held_1, start: 360, end: 457, status: tray_held_candidate, reason: "first real grasp (width ~0.028 m), lifted to ~0.16 m, released ~457-465"}, {name: regrasp_1, start: 457, end: 525, status: tray_on_table, reason: "released, set down, regrasp"}, {name: held_2, start: 525, end: 648, status: tray_held_candidate, reason: "second grasp, released ~648-660"}, {name: regrasp_2, start: 648, end: 765, status: tray_on_table, reason: "released, regrasp"}, {name: held_3, start: 765, end: 1462, status: tray_held_candidate, reason: "third grasp; the robot is stationary from ~1320, gripper opens 1462-1470"}, {name: released, start: 1462, end: 1677, status: tray_on_table, reason: "released"}]}
+  - name: run2_tray_full
+    run: run2
+    object: white_dustpan
+    support: robot_held_tray
+    start: 0
+    end: 527
+    note: >-
+      Tray (dustpan) 6-D track for the run2 moving-plane support model, same recipe as run4_tray_full: seeded once at the rest frame 0 by a two-view
+      silhouette fit of the asset mesh (SAM2 box-prompt masks with negative clicks on the hovering gripper, butter box region ignored), region-only M3T
+      top+side, no re-initialisation. The robot hovers above the tray from the first frame, closes the gripper ~330, lifts from ~345 and holds the tray
+      until the recording ends (527).
+    baselines: []
+    image_initializations:
+      - name: tray_rest_silhouette
+        dimensions_m: [0.2340, 0.2120, 0.0369]
+        source: "6-DOF two-view silhouette fit (yaw grid + Powell restarts at 250/265 deg over yaw/xy/height/tilt, 6k-triangle decimation, per-triangle convex rasterisation) of the asset mesh to SAM2 masks at the rest frame 0, 2026-11-11 (/tmp/sia_r12tape/tray_seed_fit.py); the run11 table plane only seeded the search (a planar fit on that plane gave side IoU 0.55 only); the butter box region (its M3T pose at frame 0) is ignored in the IoU; image fit, not physics state and not independent accuracy"
+        poses:
+          - {top_frame: 0, rois: [145, 118, 322, 288], side_roi: [328, 372, 447, 447], negative_clicks_top: [[232, 138], [318, 140], [265, 85]], silhouette_iou: [0.7964, 0.7538], tilt_from_run11_table_normal_deg: 20.12, height_offset_from_run11_table_plane_m: 0.0177,
+             top_from_object: [[-0.2539351911, 0.910258994, 0.3270252017, -0.1297292829], [0.545826995, 0.4139884882, -0.7284822738, 0.0226767006], [-0.7984922105, -0.0064881022, -0.6019701772, 0.7860138126], [0.0, 0.0, 0.0, 1.0]]}
+    review_provenance: "No root review (2026-11-11): the held window below comes from the robot gripper width / EE height, not from an image review. The seed tilt of ~20 deg from the run11 table normal (box track at frame 0: 18 deg) is unexplained (camera motion between runs or local cloth geometry) and is left to M3T."
+    tracking_review: {status: pending_review_tray_track, reason: "Tray track for the run2 moving-plane support model; eligibility of box observations is decided in video_sysid (support tray mode) from this track, the box track and the mesh floor/wall geometry.",
+      intervals: [{name: rest_under_gripper, start: 0, end: 345, status: tray_on_table, reason: "tray resting while the gripper descends and closes (~330)"}, {name: held, start: 345, end: 527, status: tray_held_candidate, reason: "tray lifted and moved until the end of the recording"}]}
   - name: run5_box_full
     run: run5
     object: butter_box

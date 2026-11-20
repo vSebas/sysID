@@ -110,9 +110,13 @@ def _refine_cem(residual, initial, bounds, options, evaluate_batch):
             cem_cost=float(global_result.cost), final_cost=float(costs.min())),
         population_size=global_result.population_size)
 
-def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
-    """Bounds limit each parameter. Optional population batches preserve candidate order."""
+def optimize(residual, initial, bounds, options, *, evaluate_batch=None, feasible=None):
+    """Bounds limit each parameter. Optional population batches preserve candidate order. `feasible` (eki only): optional cheap boolean admissibility query of a
+    physical candidate vector; it selects the constrained EKI variant of optimizer_extensions (feasibility-aware first ensemble, backtracked updates, explicit
+    stall / failure reasons, report in result.constrained). None (default) leaves every method, including eki, exactly as before."""
     method = options.get("optimizer", "least_squares")
+    if feasible is not None and method != "eki":
+        raise ValueError("A feasibility callback is supported by the eki optimizer only.")
     if method in ("cem_dfols", "cem_least_squares"):
         return _refine_cem(residual, initial, bounds, options, evaluate_batch)
     budget = options.get("max_evaluations", 100)
@@ -123,6 +127,7 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
     result = None
     population_size = None
     ensemble_trace = []
+    constrained_report = {}
     evaluation_limit = budget
     if evaluate_batch is not None and method not in ("cem", "cma_es", "differential_evolution", "bads", "mads", "eki"):
         raise ValueError("Unsupported batch optimizer.")
@@ -319,7 +324,7 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
         from optimizer_extensions import search
         if method=="eki":population_size=settings.get("ensemble_size",32)
         try:
-            success,message=search(method,initial,lower,upper,options,cost,evaluate,population_cost,_EvaluationLimit,trace=ensemble_trace)
+            success,message=search(method,initial,lower,upper,options,cost,evaluate,population_cost,_EvaluationLimit,trace=ensemble_trace,feasible=feasible,report=constrained_report)
         except _EvaluationLimit:
             pass
 
@@ -337,6 +342,8 @@ def optimize(residual, initial, bounds, options, *, evaluate_batch=None):
         result.population_size = int(population_size)
     if ensemble_trace:
         result.ensemble_trace = ensemble_trace
+    if constrained_report:
+        result.constrained = constrained_report
     result.method = method
     result.nfev = len(evaluated)  # includes finite-difference probes
     result.history_x = np.array(list(evaluated))

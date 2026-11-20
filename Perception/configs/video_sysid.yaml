@@ -15,7 +15,9 @@ box:
   com: uniform_density_geometric_center
 gravity_m_s2: 9.81                     # along -z of the table frame (z points up out of the table)
 dt: 0.001                              # SIMPLE step; the simulated trajectory is interpolated at the actual capture times
-contact_penetration_tolerance_m: 0.008 # initial poses may already be in contact; deeper interpenetration is rejected, not corrected
+contact_penetration_tolerance_m: 0.008 # initial poses may already be in contact; deeper interpenetration is rejected, not corrected (legacy allowance for a noisy MEASURED first pose used as the start)
+# latent_start_penetration_tolerance_m: (optional, unset here) tolerance of an ESTIMATED latent start instead of the legacy value above (video_sysid.start_tolerance); only the
+#   support_sensitivity follow-up modes set it (near zero after native clearance checks). Absent = every existing fit / cross-validation behaves exactly as before.
 friction:
   bounds: [0.05, 1.0]
   initial: 0.4
@@ -81,10 +83,21 @@ support_models:                        # mode `tray:<name>`: stage moving-tray o
     sliding_speed_m_s: 0.02                # relative box speed (smoothed) above which a row counts as sliding; stick-only intervals bound friction from below only
     bottom_clearance_m: 0.006              # |lowest box vertex - local floor| above this = not resting (bounce / tilt / tracking error) -> ineligible
     min_interval_rows: 6
-    max_interval_s: 2.0                    # eligible runs are chunked to at most this duration (short initial-state fits)
     gravity: robot_base_z                  # gravity direction in the camera frame: robot base vertical through the fitted extrinsic; run11 table normal and tray rest normal reported for comparison
     validation_frames: [350, 450, 550, 650]   # held-out frames for the projection overlays (both views)
     video_slowdown: 2
+    geometry:                              # mode `tray_geometry:run4_tray` (prep only, host .venv with open3d + coacd; never run by a fit): CoACD convex parts of the staged tray asset mesh
+      output: ../results/video_sysid/run4_tray/geometry/tray_collision.json   # ONE JSON: source mesh path + SHA-256, coacd version, every setting actually used, each part's vertices / triangles (native asset frame, metres)
+      # mesh: defaults to <benchmark_root>/<tray_clip>/mesh/<object>.obj (results/pose_benchmark/run4_tray_full/mesh/white_dustpan.obj), the same file FloorGeometry reads when staging
+      coacd:                               # every key must exist in the installed coacd.run_coacd signature (checked; real_metric was present in the host wheel on 2026-11-11). OpenMP threads: env VIDEO_SYSID_PREP_OMP_THREADS (default 10), not a config key
+        threshold: 0.0015                  # target collision-aware concavity in metres; hull cap may prevent reaching it, so surface fidelity is checked separately
+        real_metric: true
+        max_convex_hull: 128
+        mcts_iterations: 100
+        mcts_nodes: 20
+        resolution: 2000
+        seed: 0
+        preprocess_mode: auto
     fit:                                   # profile for `fit:run4_tray` / `compare` groups: moving-plane rollout, same whitened position/SO(3) objective, world = top camera frame
       observations: ../results/video_sysid/run4_tray/observations.npz
       output: ../results/video_sysid/run4_tray/fit
@@ -94,6 +107,105 @@ support_models:                        # mode `tray:<name>`: stage moving-tray o
         slide_1: {index: 0, frames: [357, 382], role: moving_tray_sliding}   # 25 rows, 8 above the sliding threshold, 23 mm relative travel, tray tilt up to 15 deg; 'informative' is a relative-motion flag, not identifiability
         # slide_2: {index: 1, frames: [576, 606], role: moving_tray_sliding}   # staged candidate (30 rows, 10 sliding, 29 mm): enable only after parent review; the former fast 530-540 interval failed the whole-box wall test
       cases_note: "interval 2 (640-670, one row at the threshold) and the stick-only intervals 3-4 stay staged with fit_eligible false; nothing is pooled before parent review"
+  run4_tray_geometry:                    # fit-only profile (`fit:run4_tray_geometry`, compare / cross-validation groups below): the SAME staged run4 observations, but the tray is its asset mesh as fixed
+    fit:                                   # convex collision parts (floor AND walls, support_models.run4_tray.geometry output) in the UNshifted asset frame instead of one plane per interval. Same dt, optimizer,
+      observations: ../results/video_sysid/run4_tray/observations.npz   # objective, observations, weights and assumed mass as run4_tray. ASSUMPTION: floor and walls share the one fitted friction coefficient.
+      output: ../results/video_sysid/run4_tray_geometry/fit
+      support: {kind: moving_tray, collision_geometry: ../results/video_sysid/run4_tray/geometry/tray_collision.json, smoothing: {window: 9, order: 3}, tray_sample_pad_s: 0.6}
+      min_rows_per_throw: 6
+      throws:                              # the two run4 windows already fitted with the plane (comparison slide_1, comparison_motion_2 slide_2): held-out comparison plane vs geometry on identical rows
+        slide_1: {index: 0, frames: [357, 382], role: primary}
+        slide_2: {index: 1, frames: [576, 606], role: primary, diagnostic: true}   # diagnostic = bypass the staged fit_eligible flag locally exactly as the motion_2 comparison loaded this window (30 rows); valid_pose & eligible (wall-free, resting) rows only, no wall or other rows enabled
+  run1_tray:                             # run1: three grasps, jointly fitted shared camera transform; only the strongest slide is enabled for diagnostic fitting
+    output: ../results/video_sysid/run1_tray
+    run: run1
+    trajectory: ../data/collection216/run1/trajectory.hdf5
+    box_clip: run1_box_full                # full-video M3T box track, candidate_tracking_with_blur (caution 1460-1480 excluded)
+    tray_clip: run1_tray_full              # region-only M3T of the dustpan asset, seeded at the rest frame 0 (own two-view silhouette fit, never the run4 seed or relation)
+    floor: {cell: 0.002, floor_max: 0.006, margin: 0.004}
+    tray_source: robot_rigid
+    relation_fit: {frames: [[380, 450], [545, 640], [790, 1320]], holdout_stride: 2, weights: [0.005, 0.02]}   # per grasp, after the lift settles; the robot is stationary 1320-1462
+    held_window: [[380, 457], [545, 648], [790, 1462]]   # SETTLED intervals only (2026-11-12): each starts where its relation_fit starts. The former 360 / 525 / 765 starts included unsecured grasp frames
+                                           #   (first robot grasp begins ~377; robot-vs-image tray pose at 360-367 median 23 mm / 18 deg) that the rigid relation was neither fitted nor held out on; failed close 195-240 and the brief lift 285-315 stay excluded
+    smoothing: {window: 9, order: 3}
+    sliding_speed_m_s: 0.02
+    bottom_clearance_m: 0.006
+    min_interval_rows: 6
+    gravity: robot_base_z
+    validation_frames: [400, 440, 580, 620, 900, 1100]
+    video_slowdown: 1                      # native 15 fps review video
+    fit:
+      observations: ../results/video_sysid/run1_tray/observations.npz
+      output: ../results/video_sysid/run1_tray/fit
+      support: {kind: moving_plane, smoothing: {window: 9, order: 3}, tray_sample_pad_s: 0.6}
+      min_rows_per_throw: 6
+      throws:                              # index = interval_index in observations.npz; weak 8-10 mm intervals remain staged but are not enabled for fitting
+        slide_1: {index: 0, frames: [393, 412], role: moving_tray_sliding}   # grasp 1: 19 rows, 7 above threshold (5 adjacent pairs), 22 mm travel down the tray tilted up to 22 deg; strongest case
+  run2_tray:                             # run2: single grasp ~330, lifted from ~345 to the end of the recording (527); box review caution 450-490 excluded
+    output: ../results/video_sysid/run2_tray
+    run: run2
+    trajectory: ../data/collection216/run2/trajectory.hdf5
+    box_clip: run2_box_full
+    tray_clip: run2_tray_full
+    floor: {cell: 0.002, floor_max: 0.006, margin: 0.004}
+    tray_source: m3t                       # the rigid hand-tray relation does NOT hold in run2 (residual median 17 mm, p90 28 mm / 26 deg, 2026-11-11 staging): the image track itself is the tray source; the relation is still fitted and reported as a diagnostic
+    relation_fit: {frames: [360, 480], holdout_stride: 2, weights: [0.005, 0.02]}
+    held_window: [345, 481]                # the robot log freezes at sample 481 (45 repeated rows to the end): no EE data after that, so the held window ends there although the tray stays in the hand
+    smoothing: {window: 9, order: 3}
+    sliding_speed_m_s: 0.02
+    bottom_clearance_m: 0.006
+    min_interval_rows: 6
+    gravity: robot_base_z
+    validation_frames: [370, 400, 430, 500]
+    video_slowdown: 1
+    fit:
+      observations: ../results/video_sysid/run2_tray/observations.npz
+      output: ../results/video_sysid/run2_tray/fit
+      support: {kind: moving_plane, smoothing: {window: 9, order: 3}, tray_sample_pad_s: 0.6}
+      min_rows_per_throw: 6
+      throws: {}
+full_video:                            # mode `full_video:<name>`: SIMPLE whole-video DIAGNOSTIC on the RAW M3T box track (not the staged sliding intervals, not the joint 13-D fit). Conditional estimator:
+  run4:                                #   (1) the initial state is fitted on the first initialization_rows accepted poses with friction FIXED at initialization_friction, then FROZEN; (2) ONE shared friction is optimized over
+    output: ../results/video_sysid/run4_tray_geometry/full_video_hybrid   # one continuous rollout from the first to the last accepted pose (no resets), every structurally valid row scored in J = 0.5 r'r. full_video_validate:run4 = inputs only.
+                                         #   the earlier raw-tray run (tray_input absent = raw_m3t) stays in ../results/video_sysid/run4_tray_geometry/full_video and is never rewritten
+    box_track: ../results/pose_benchmark/run4_box_full/backends/m3t_top_side.npz    # raw M3T (frame_indices, times, poses_cam, valid), 804 rows, frames 0-806, top-camera frame, COM = geometric centre
+    tray_track: ../results/pose_benchmark/run4_tray_full/backends/m3t_top_side.npz  # raw M3T tray track, same captures: the raw BASELINE of tray_input (and the support input itself in mode raw_m3t); the file is never modified
+    staged_metadata: ../results/video_sysid/run4_tray/observations.npz   # read for box_dimensions_m / com_assumption / gravity_world and, in tray_input.mode hybrid, tray_world_from_tray_robot on robot_frames ONLY; its held-state masks never gate the raw tracks
+    tray_input:                          # tray SUPPORT input policy (select_tray_input): preprocessing of the prescribed tray trajectory ONLY. Never a box-pose correction, never a fit-interval mask: all 804 accepted
+      mode: hybrid                       #   box poses stay in the objective, one continuous rollout, no resets, no box pose is read here. raw_m3t = every valid raw tray sample (default when this key is absent: old snapshots).
+      stationary:                        #   hybrid = manually reviewed support annotation (tray visibly at rest while the raw normal drifts 6-10 deg in the first 10 s): each segment [lo, hi) is replaced by ONE constant
+        - {frames: [0, 270], anchor_frames: [0, 1]}       #   anchor pose = mean position / Rotation.mean of the valid raw rows in anchor_frames [lo, hi) (frame 0 alone = the image-seeded rest pose); anchors must lie inside the segment
+        - {frames: [765, 807], anchor_frames: [785, 807]} #   final rest on the table. Interior weight 1; quintic smoothstep ramps in CAPTURE TIME over blend_frames OUTSIDE the segment ([lo-blend, lo] in, [hi, hi+blend] out; cut by the record edge = 1)
+      robot_frames: [330, 720]           #   staged tray_world_from_tray_robot (held-window rigid relation, calibration NOT refit) sampled ONLY at recorded frames inside [330, 720) and the staged held mask: weight 1 on [350, 700],
+      blend_frames: 20                   #   ramps raw->robot 330..350 and robot->raw 700..720 INSIDE the window; never extrapolated. Raw M3T everywhere else (270..330 incl. grasp ~284 / lift ~295, 720..745). Supports must not overlap.
+                                         #   Blend: p linear, R = R_raw Exp(w log(R_raw^-1 R_target)); blend + TrayKinematics smoothing leave non-zero derivatives near the boundaries (reported, no accuracy claim).
+    clips: {box: run4_box_full, tray: run4_tray_full}   # pose_benchmark.yaml clip names: hardware timestamps check and tracking_review flags (REPORTING / shading only, never a gate)
+    report_held_window_from: run4_tray   # support_models.<name>.held_window ([330, 720]): pre / held / post metrics of the SAME rollout for the report only; no scoring gate, no reset
+    support: {kind: moving_tray, collision_geometry: ../results/video_sysid/run4_tray/geometry/tray_collision.json, smoothing: {window: 9, order: 3}}   # same convex parts as run4_tray_geometry; all raw tray samples used
+    initialization_rows: 8               # first accepted poses (~0.47 s) that define the initial state; guess and bounds (global initial_state) from these rows alone
+    initialization_strategy: pose_trend  # pose_trend (default): linear least-squares pose trend in time over the prefix rows (p0, v0; R0, w0 from world-relative rotation logs), lifted along the smoothed tray normal at
+                                         #   t_start ONLY if it penetrates the collision geometry (bisection inside initial_state.position_m, refuses otherwise); no optimization, no future pose. prefix_eki: the first
+                                         #   attempt (EKI state fit on the prefix with friction fixed; root trial 2026-11-11: overfit the opening 0.47 s, started 7.8 mm penetrated with v 0.26 m/s / w 4.7 rad/s)
+    initialization_friction: 0.25        # prefix_eki: friction FIXED during the state fit; pose_trend: used ONLY for the diagnostic prefix cost of the trend state. A declared assumption, not a known value
+    initialization:                      # prefix_eki only: EKI over the 12 state coordinates (friction injected, never searched): one run per seed, max_evaluations PER seed, lowest PREFIX cost wins (never a full-record cost)
+      optimizer: eki
+      max_evaluations: 600
+      strict_budget: true
+      seeds: [0, 1]
+      eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: []}
+    friction: {initial: 0.25, bounds: [0.05, 1.0]}   # the scalar candidate; the frozen state vector is injected into every candidate of every method
+    fit:                                 # methods run in this order on the identical frozen state and residual pool (10 workers on a 12-CPU host: parallel auto, reserve 2, BLAS 1); same budget and seed each
+      methods: [eki, cem]                # hybrid tray input: scalar EKI (16 members) and CEM (pop 16), 64 evaluations each, same frozen state / pool / budget / seed; the raw-tray folders stay as diagnostics; nothing here was tuned
+      max_evaluations: 64
+      seed: 0
+    methods:                             # scalar recipes (global_indices [0] = friction sampled over its whole range)
+      eki: {strict_budget: true, eki: {ensemble_size: 16, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}
+      cem: {strict_budget: true, cem: {population_size: 16, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}}
+    worker_startup_timeout_s: 3600       # each worker warms up with one full-record rollout before the first batch
+    # Rejection: structural only (finite proper SE(3) for box AND tray, unit quaternion; read_m3t rejects duplicate / non-increasing times); the 70 review-caution frames 460-530 stay in the primary score and are
+    # reported / shaded separately. A failed rollout keeps the 1e6 sentinel for EKI rejected-member recycling; other methods receive 1e12. A best candidate that was
+    # rejected is reported as failed, never as a fit. Known limitation: the raw tray normal drifts before the pickup (tray physically at rest) = support-track error; tray_input hybrid replaces it by the reviewed
+    # constant anchors (support preprocessing only); summary.json keeps raw_baseline AND selected support diagnostics and the policy (anchors, source weights / rows, robot provenance, selected - raw differences).
 comparisons:                           # extra named comparison groups (`compare:<name>`): same structure as `comparison`, separate output; the master comparison above is never rewritten by them
   run4_tray:                           # moving tray, one case (slide_1 above through the fit profile), all four optimizers, same budget / seed / shared objective and residual pool as everywhere else
     fit_profile: run4_tray
@@ -101,6 +213,23 @@ comparisons:                           # extra named comparison groups (`compare
     max_evaluations: 2000
     seed: 0
     methods: [eki, cem, differential_evolution, cem_least_squares]
+    cases:
+      slide_1: {throws: [slide_1]}
+  run4_tray_geometry:                  # tray collision geometry (convex parts) on the same run4 windows: eki and cem, same budget / seed / objective; separate cases, no joint fit; frozen configs carry the resolved JSON path + parts hash
+    fit_profile: run4_tray_geometry
+    output: ../results/video_sysid/run4_tray_geometry/comparison
+    max_evaluations: 2000
+    seed: 0
+    methods: [eki, cem]
+    cases:
+      slide_1: {throws: [slide_1]}
+      slide_2: {throws: [slide_2]}
+  run1_tray:                           # run1 moving tray: adaptive EKI and CEM, identical budget and seed; strongest slide only; results are diagnostic
+    fit_profile: run1_tray
+    output: ../results/video_sysid/run1_tray/comparison
+    max_evaluations: 2000
+    seed: 0
+    methods: [eki, cem]
     cases:
       slide_1: {throws: [slide_1]}
   run11_throw08_retry:                 # throw08 retry (corner-fit seed at 332, backward-tracked moving rows); DIAGNOSTIC: fit alone with all four optimizers, same budget and seed as the master comparison
@@ -112,6 +241,54 @@ comparisons:                           # extra named comparison groups (`compare
       throw_08: {throws: [throw_08]}
     diagnostic_throws:
       throw_08: {index: 7, frames: [330, 333], role: diagnostic_retry_pending_root_review, min_rows: 3}   # rows 330-332 (3): 329 is the blurred mid-flight backward-tracked row, excluded; fit_end 333
+transfers:                             # mode `transfer:<name>`: whole-run4 full-video frictions (FIXED, read from the saved training summaries) forecast on a HELD-OUT run1 record; no friction fit, no initial-state optimization
+  run4_to_run1:                        #   transfer_validate:<name> = inputs / training checks only (no SIMPLE). Outputs <output>/{config.yaml (self-contained snapshot, rerun: transfer:<name> <output>/config.yaml), summary.json, forecast.npz, forecast.png}
+    output: ../results/video_sysid/run4_tray_geometry/full_video_hybrid/run1_transfer   # replaces the earlier temporary diagnostic outputs (that baseline was saved to /tmp by root); the training folders / top summary are never rewritten
+    training: {eki: ../results/video_sysid/run4_tray_geometry/full_video_hybrid/eki, cem: ../results/video_sysid/run4_tray_geometry/full_video_hybrid/cem}   # summary.json (status done, recorded cost == cost_recomputed_in_parent replay guard, model) + fit.npz theta[0]; the 55 s training rollout is NOT repeated
+    box_track: ../results/pose_benchmark/run1_box_full/backends/m3t_top_side.npz    # raw M3T box track (top-camera frame, COM = geometric centre): structural validity only, every row in `frames`
+    tray_track: ../results/pose_benchmark/run1_tray_full/backends/m3t_top_side.npz  # raw M3T tray track, same captures: raw baseline / raw source of tray_input
+    staged_metadata: ../results/video_sysid/run1_tray/observations.npz   # read for box_dimensions_m / com_assumption / gravity_world and tray_world_from_tray_robot on robot_frames ONLY; its interval eligibility / held masks never gate the box rows
+    frames: [360, 457]                   # the first grasp sequence incl. approach / settling: ALL 96 captures retained (same span as the earlier test), NOT a new shorter friction window; no sliding / review / wall / rest gate
+    prefix_rows: 8                       # pose_trend initial state from these rows only (minimal lift along the tray normal ONLY if it penetrates; no downward shift, no floor offset, no optimization); every later row is held out
+    support: {kind: moving_tray, collision_geometry: ../results/video_sysid/run4_tray/geometry/tray_collision.json, smoothing: {window: 9, order: 3}}   # same convex parts + SHA as the training; support samples cropped to `frames`
+    tray_input: {mode: hybrid, stationary: [], robot_frames: [380, 450], blend_frames: 10}   # robot-rigid tray poses inside the VALIDATED relation only (relation_fit 380-450, held window 380-457), raw M3T before / after, quintic ramps inside;
+                                         #   never extrapolated (select_tray_input refuses non-held / non-finite robot rows); all box observations in the span are still scored
+    control_frictions: [0.10, 0.90]      # fixed control values forecast alongside the training frictions
+cross_validation:                      # mode `cross_validate`: held-out-motion forecasting with friction FIXED to a saved single-motion fit; nothing in the training folders is rewritten
+  output: ../results/video_sysid/cross_motion_validation   # <output>/<pair>/<train>_to_<test>/{forecast.npz,forecast.png,direction.json} + summary.{json,csv} + comparison.png (rewritten after every case)
+  cases:                               # saved single-motion fit folders (one sub-folder per method: config.yaml, summary.json, fit.npz, <motion>_fit.npz); never the joint fit
+    slide_1: ../results/video_sysid/run4_tray/comparison/slide_1                  # run4 moving tray, interval 0 (25 rows)
+    slide_2: ../results/video_sysid/run4_tray/comparison_motion_2/slide_2         # run4 moving tray, interval 1 (30 rows)
+    throw_04: ../results/video_sysid/parallel_comparison/throw_04                 # run11 static table (5 rows)
+    throw_09: ../results/video_sysid/parallel_comparison/throw_09                 # run11 static table (5 rows)
+  pairs:                               # each pair runs in both directions (a -> b and b -> a): friction from the training case, forecast of the test case
+    run4_tray: [slide_1, slide_2]
+    run11_table: [throw_04, throw_09]
+  methods: [eki, cem]                  # training fits reused per direction: <case>/<method>/ (friction read from fit.npz theta[0], checked against summary.json)
+  test_loader_method: eki              # the test motion is loaded through <test case>/<this method>/config.yaml (observations, interval, support model); its fitted theta is NOT read
+  prefix_rows: 3                       # first accepted rows of the test motion used ONLY to fit the 12 initial-state coordinates; every later row is forecast and scored, never optimized on
+  control_frictions: [0.1, 0.9]        # fixed control values forecast alongside the training frictions
+  seeds: [0, 1]                        # one prefix state fit per seed; the best FINITE prefix cost is kept (held-out rows play no part in the choice)
+  state_fit:                           # EKI over the 12 initial-state coordinates with friction injected (global_indices empty: friction is not searched)
+    optimizer: eki
+    max_evaluations: 1000
+    strict_budget: true
+    eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: []}
+  verification:                        # a training fit is reused only if its config hash, saved observations and recorded cost are reproduced from the current inputs; otherwise the direction fails loudly
+    relative_cost_tolerance: 1.0e-6    # |recomputed - recorded| <= tolerance * |recorded| for the saved theta (one in-process evaluation)
+    observation_atol: 1.0e-9           # saved <motion>_fit.npz observations vs the rows loaded now (times, positions, quaternions; frames must be identical)
+  workspace_mount: /workspace          # the frozen case configs carry absolute /workspace paths (docker mount of the project); if that directory does not exist here they are remapped in memory to project_root
+  project_root: ../..                  # Physics-Grounded_WMs, relative to this file
+  # Moving tray: the plane height for the test motion is the median floor_z_m at the prefix frames only (the staged interval offset used the whole interval, i.e. later box poses);
+  # the tray trajectory over the whole interval is the measured support input, so moving-tray forecasts are conditional on the measured support motion. Observations are M3T tracks, not ground truth.
+cross_validations:                     # `cross_validate:<group>`: these keys REPLACE the corresponding cross_validation keys (cases, pairs, output); methods, seeds, prefix_rows, state_fit, controls, verification are inherited
+  run4_tray_geometry:                  # geometry fits (comparisons.run4_tray_geometry) as training fits, re-verified by the same checker (hash, saved rows, recomputed cost WITH the geometry); plane fits are never reused here (different physics)
+    output: ../results/video_sysid/run4_tray_geometry/validation
+    cases:
+      slide_1: ../results/video_sysid/run4_tray_geometry/comparison/slide_1
+      slide_2: ../results/video_sysid/run4_tray_geometry/comparison/slide_2
+    pairs:
+      run4_tray_geometry: [slide_1, slide_2]
 optimizer:                             # mode `fit`: `optimizer` selects a recipe from `methods` below (eki, cem, differential_evolution or cem_least_squares); every key here overrides the recipe (sub-dicts merge one level deep)
   optimizer: eki
   max_evaluations: 2000                # total residual evaluations (EKI: rollouts across the ensemble, iterations = max_evaluations / ensemble_size); same budget as `comparison`

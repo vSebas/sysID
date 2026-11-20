@@ -1,0 +1,43 @@
+{
+  "repository": "https://github.com/Lifelong-Robot-Learning/LIBERO",
+  "commit": "8f1084e3132a39270c3a13ebe37270a43ece2a01",
+  "folder": "libero/libero/assets/stable_hope_objects/butter",
+  "restored": {
+    "butter.mtl": {
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/butter.mtl",
+      "size": 48,
+      "git_blob_sha1": "2eceea945c97d9c7280736d82ba39e0e8795afc0",
+      "sha256": "ff20af8773aad284ea9020ef6271bb26b256d2e0c0cc830112cff8ccc16bcd29"
+    },
+    "texture_map.png": {
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/texture_map.png",
+      "size": 3158511,
+      "git_blob_sha1": "57ef8521da5dae3d054ab6ac81d7ddbed2f1e630",
+      "sha256": "e344d473644d71b919484f6b93d52707ea4821fe05c14514d7cd6cc24f2486c2"
+    },
+    "visual/butter_vis.msh": {
+      "url": "https://raw.githubusercontent.com/Lifelong-Robot-Learning/LIBERO/8f1084e3132a39270c3a13ebe37270a43ece2a01/libero/libero/assets/stable_hope_objects/butter/visual/butter_vis.msh",
+      "size": 1554676,
+      "git_blob_sha1": "964a2175fa6285922e6a7493433e8f0d506a11b9",
+      "sha256": "88b3916e53c813c7e06c856d7e0563e636c07247d95982c2cd05abc0ebd0cc68"
+    }
+  },
+  "upstream_listing_via": "GitHub contents API at the pinned ref",
+  "existing_files_checked": {
+    "butter.obj": {
+      "git_blob_sha1": "8369feb7476327a7712b5a4e58b35cf78ec1749f",
+      "matches_upstream": true
+    },
+    "butter.xml": {
+      "git_blob_sha1": "9f76e04a0c2edc56e9007337cb9cdb037052adb0",
+      "matches_upstream": true
+    },
+    "hope_butter_coll.obj": {
+      "git_blob_sha1": "8f3ca875964e652b01b2874c75efcae4a782432b",
+      "matches_upstream": true
+    }
+  },
+  "retrieved_utc": "2026-11-19T10:46:23Z",
+  "references": "butter.obj: mtllib butter.mtl, usemtl textured:_texture; butter.mtl: map_Kd texture_map.png; butter.xml: texture texture_map.png, mesh visual/butter_vis.msh (scale 0.0075)",
+  "note": "Downloaded unchanged from the pinned public commit to complete the references of the original files; the original OBJ is not modified."
+}

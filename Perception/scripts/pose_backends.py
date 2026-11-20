@@ -1,7 +1,8 @@
 """Optional-import adapters around two official pose backends.
 
 Both expect meshes in metres with the geometric centre at the mesh origin.
-Neither uses depth. All poses are 4x4 numpy arrays, rows/cols in metres.
+The M3T adapter uses RGB and optionally aligned raw depth; MegaPose optionally accepts aligned metric depth.
+All poses are 4x4 numpy arrays, rows/cols in metres.
 
 M3TTracker  -- temporal region(+texture) tracker (pym3t, M3T). Needs an
                image-derived initial pose at the first frame; afterwards each
@@ -9,8 +10,12 @@ M3TTracker  -- temporal region(+texture) tracker (pym3t, M3T). Needs an
                one DummyColorCamera + RegionModality per view. Headless: no
                viewers are created (M3T still opens a hidden GLFW context, so
                run under Xvfb on CPU hosts).
-MegaPoseRGB -- independent single-image RGB pose estimator (megapose-1.0-RGB).
+MegaPoseRGB -- independent single-image estimator (RGB default, optional RGB-D model).
                Needs an object bbox per call; no temporal state; CUDA only.
+
+FoundationPoseRGBD -- official model-based FoundationPose: single-view RGB-D registration
+               from an object mask, then frame-to-frame refinement. Container
+               sia-foundationpose only (image wenbowen123/foundationpose, CUDA).
 
 Imports of pym3t / torch / megapose happen lazily inside the classes so this
 module can be imported anywhere. Tracking-step failures propagate as
@@ -53,19 +58,24 @@ def _import_pym3t():
 
 
 class M3TTracker:
-    """Multi-view M3T region(+texture) tracker over one rigid body.
+    """Multi-view M3T region(+texture)(+depth) tracker over one rigid body.
 
     intrinsics_by_view:        {view: 3x3 K}
     world_from_camera_by_view: {view: 4x4 camera2world}
     initial_world_from_object: 4x4 body2world used at initialize()
-    cache_dir:                 where RegionModel sparse-view binaries are written
+    cache_dir:                 where RegionModel (and DepthModel) sparse-view binaries are written
     texture:                   also add a TextureModality per view
     image_size:                (width, height) of every view's images
-    Images are uint8 HxWx3 BGR (OpenCV convention), one per view, same keys.
+    depth_scale:               optional metres per raw depth unit (M3T DepthCamera::depth_scale). When set, every view also
+                               gets a DummyDepthCamera for depth aligned to its colour image (same intrinsics and camera2world
+                               as the colour camera) and a DepthModality sharing one DepthModel; initialize()/step() then need
+                               depth_by_view. None (default) keeps the RGB tracker unchanged.
+    Images are uint8 HxWx3 BGR (OpenCV convention), one per view, same keys; depth images are raw uint16 HxW on the same
+    pixel grid (0 = missing; a zero back-projects to the camera centre, far outside the correspondence distances).
     """
 
     def __init__(self, mesh_path, intrinsics_by_view, world_from_camera_by_view,
-                 initial_world_from_object, cache_dir, texture=True, image_size=(640, 480)):
+                 initial_world_from_object, cache_dir, texture=True, image_size=(640, 480), depth_scale=None):
         m = self._m = _import_pym3t()
         mesh_path = Path(mesh_path)
         if not mesh_path.exists():
@@ -77,6 +87,10 @@ class M3TTracker:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         w, h = int(image_size[0]), int(image_size[1])
+        self.image_size = (w, h)
+        self.depth_scale = None if depth_scale is None else float(depth_scale)
+        if self.depth_scale is not None and not (np.isfinite(self.depth_scale) and self.depth_scale > 0):
+            raise ValueError(f"depth_scale must be positive metres per raw unit, got {depth_scale}")
         name = mesh_path.stem
 
         # synchronize_cameras=False: DummyColorCamera has no clock, we set images ourselves.
@@ -90,20 +104,30 @@ class M3TTracker:
             geometry.AddBody(self.body)
         region_model = m.RegionModel(name + "_region_model", self.body,
                                      (self.cache_dir / f"{name}_region_model.bin").as_posix())
-        self.cameras = {}
+        depth_model = None if self.depth_scale is None else m.DepthModel(
+            name + "_depth_model", self.body, (self.cache_dir / f"{name}_depth_model.bin").as_posix())
+        self.cameras, self.depth_cameras, self.depth_modalities = {}, {}, {}
         self._keep = []  # renderers/modalities must outlive SetUp (shared_ptr held python-side)
         for v in self.views:
             K = np.asarray(intrinsics_by_view[v], dtype=np.float64)
             if K.shape != (3, 3):
                 raise ValueError(f"K[{v}] must be 3x3")
+            intrinsics = dict(fu=float(K[0, 0]), fv=float(K[1, 1]), ppu=float(K[0, 2]), ppv=float(K[1, 2]), width=w, height=h)
             cam = m.DummyColorCamera(f"cam_{v}")
-            cam.intrinsics = m.Intrinsics(fu=float(K[0, 0]), fv=float(K[1, 1]),
-                                          ppu=float(K[0, 2]), ppv=float(K[1, 2]), width=w, height=h)
+            cam.intrinsics = m.Intrinsics(**intrinsics)
             cam.camera2world_pose = _as_T(world_from_camera_by_view[v], f"world_from_camera[{v}]")
             self.cameras[v] = cam
             region = m.RegionModality(f"{name}_region_{v}", self.body, cam, region_model)
             self.link.AddModality(region)
             self._keep.append(region)
+            if depth_model is not None:  # depth aligned to colour: the colour grid, intrinsics and pose
+                dcam = m.DummyDepthCamera(f"depth_{v}", depth_scale=self.depth_scale)
+                dcam.intrinsics = m.Intrinsics(**intrinsics)
+                dcam.camera2world_pose = _as_T(world_from_camera_by_view[v], f"world_from_camera[{v}]")
+                depth = m.DepthModality(f"{name}_depth_{v}", self.body, dcam, depth_model)
+                self.link.AddModality(depth)
+                self.depth_cameras[v], self.depth_modalities[v] = dcam, depth
+                self._keep.append(depth)
             if texture:
                 sil = m.FocusedSilhouetteRenderer(f"silhouette_{v}", geometry, cam)
                 sil.AddReferencedBody(self.body)
@@ -112,7 +136,7 @@ class M3TTracker:
                 self._keep += [sil, tex]
         self.optimizer = m.Optimizer(name + "_optimizer", self.link)
         self.tracker.AddOptimizer(self.optimizer)
-        self._geometry, self._region_model = geometry, region_model
+        self._geometry, self._region_model, self._depth_model = geometry, region_model, depth_model
         self._images = {}
         self._iteration = 0
         self.initialized = False
@@ -121,24 +145,36 @@ class M3TTracker:
         if not self.tracker.SetUp():
             raise RuntimeError("pym3t Tracker.SetUp() failed (see stderr from M3T)")
 
-    def _push_images(self, images_by_view):
+    def _push_images(self, images_by_view, depth_by_view=None):
         missing = [v for v in self.views if v not in images_by_view]
         if missing:
             raise ValueError(f"missing images for views {missing}")
+        if bool(self.depth_cameras) != (depth_by_view is not None):
+            raise ValueError("depth_by_view is required exactly when the tracker was built with depth_scale")
         for v in self.views:
             img = np.ascontiguousarray(images_by_view[v])
             if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 3:
                 raise ValueError(f"image[{v}] must be uint8 HxWx3 BGR, got {img.dtype} {img.shape}")
             self._images[v] = img  # cv::Mat wraps this buffer without copy; keep it alive
             self.cameras[v].image = img
+            if self.depth_cameras:
+                d = np.ascontiguousarray(depth_by_view[v])  # the caster ignores strides, so the buffer must be C-contiguous
+                if d.dtype != np.uint16 or d.shape != (self.image_size[1], self.image_size[0]):
+                    raise ValueError(f"depth[{v}] must be raw uint16 HxW on the colour grid, got {d.dtype} {d.shape}")
+                self._images["depth_" + v] = d
+                self.depth_cameras[v].image = d
         if not self.tracker.UpdateCameras(True):
             raise RuntimeError("pym3t Tracker.UpdateCameras() failed")
 
-    def initialize(self, images_by_view):
+    def depth_hessian_abs_sum(self):
+        """{view: sum |Hessian| of its DepthModality after the last optimisation}; 0 means no depth correspondence contributed."""
+        return {v: float(np.abs(np.asarray(mod.hessian)).sum()) for v, mod in self.depth_modalities.items()}
+
+    def initialize(self, images_by_view, depth_by_view=None):
         """Set first-frame images, place the body at the initial pose and start
         modalities (histograms / texture keyframe) from those images. Returns the pose."""
         self.initialized = False
-        self._push_images(images_by_view)
+        self._push_images(images_by_view, depth_by_view)
         self.body.body2world_pose = self.init_T
         self._iteration = 0
         # Upstream ExecuteStartingStep only acts on optimizers named via StartTracking
@@ -149,11 +185,11 @@ class M3TTracker:
         self.initialized = True
         return np.array(self.body.body2world_pose, dtype=np.float64)
 
-    def step(self, images_by_view):
+    def step(self, images_by_view, depth_by_view=None):
         """One tracking cycle on new images; returns refined 4x4 body2world."""
         if not getattr(self, "initialized", False):
             raise RuntimeError("M3TTracker.step() before a successful initialize()")
-        self._push_images(images_by_view)
+        self._push_images(images_by_view, depth_by_view)
         self._iteration += 1
         if not self.tracker.ExecuteTrackingStep(self._iteration):
             raise RuntimeError(f"pym3t Tracker.ExecuteTrackingStep({self._iteration}) failed")
@@ -166,19 +202,22 @@ class MegaPoseRGB:
     The model and Panda3D batch renderer (offscreen, n_workers subprocesses) are loaded on
     the first estimate() call. Because the renderer spawns workers, any script that uses
     this class must guard its entry point with ``if __name__ == "__main__":``.
-    estimate(rgb_uint8 HxWx3 RGB, K 3x3, bbox_xyxy) -> 4x4 camera_from_object.
+    estimate(rgb_uint8 HxWx3 RGB, K 3x3, bbox_xyxy, depth_m=None) -> 4x4 camera_from_object.
+    RGB-D models require depth_m in metres on the RGB pixel grid (zero = missing).
     """
 
     MODEL = "megapose-1.0-RGB"
     N_POINTS = 20000  # surface points resampled into the mesh DB (cropping only)
 
-    def __init__(self, mesh_path, label="object", n_workers=1, batch_size=8):
+    def __init__(self, mesh_path, label="object", n_workers=1, batch_size=8, model_name=None):
         self.mesh_path = Path(mesh_path)
         if not self.mesh_path.exists():
             raise FileNotFoundError(self.mesh_path)
         self.label, self.n_workers, self.batch_size = label, int(n_workers), int(batch_size)
         self._estimator = None
         self._params = None
+        self.model_name = model_name or self.MODEL
+        self.requires_depth = None  # Resolved lazily so M3T-only imports remain lightweight.
 
     @staticmethod
     def _env():
@@ -198,8 +237,11 @@ class MegaPoseRGB:
             raise ImportError("megapose/torch not importable; use the host .venv") from e
         if not torch.cuda.is_available():
             raise RuntimeError("MegaPoseRGB requires CUDA")
+        if self.model_name not in NAMED_MODELS:
+            raise ValueError(f"Unknown MegaPose model: {self.model_name}")
+        self.requires_depth = bool(NAMED_MODELS[self.model_name]["requires_depth"])
         ds = RigidObjectDataset([RigidObject(label=self.label, mesh_path=self.mesh_path, mesh_units="m")])
-        est = load_named_model(self.MODEL, ds, n_workers=self.n_workers, bsz_images=self.batch_size)
+        est = load_named_model(self.model_name, ds, n_workers=self.n_workers, bsz_images=self.batch_size)
         est.bsz_objects = 1
         # Official mesh DB resampling: cropping needs >=2000 surface points, a procedural box has
         # 8 vertices. Rendering still uses the exact mesh. Seeded once, global RNG state restored.
@@ -212,10 +254,10 @@ class MegaPoseRGB:
         est.coarse_model.mesh_db = dsdb
         est.refiner_model.mesh_db = dsdb
         self._estimator = est.cuda().eval()
-        self._params = dict(NAMED_MODELS[self.MODEL]["inference_parameters"])
+        self._params = dict(NAMED_MODELS[self.model_name]["inference_parameters"])
 
-    def estimate(self, rgb_uint8, K, bbox_xyxy):
-        """Returns 4x4 camera_from_object (TCO) for the object inside bbox_xyxy (pixels)."""
+    def estimate(self, rgb_uint8, K, bbox_xyxy, depth_m=None):
+        """Camera_from_object pose; RGB-D models require aligned metric depth (zero = missing)."""
         if self._estimator is None:
             self._load()
         import torch
@@ -229,7 +271,17 @@ class MegaPoseRGB:
         bbox = np.asarray(bbox_xyxy, dtype=np.float32).reshape(4)
         if not (bbox[2] > bbox[0] and bbox[3] > bbox[1]):
             raise ValueError(f"degenerate bbox {bbox.tolist()}")
-        obs = ObservationTensor.from_numpy(rgb, None, np.asarray(K, dtype=np.float32)).cuda()
+        depth = None
+        if self.requires_depth:
+            if depth_m is None:
+                raise ValueError(f"{self.model_name} requires depth in metres aligned to RGB")
+            depth = np.asarray(depth_m, dtype=np.float32)
+            if depth.shape != rgb.shape[:2]:
+                raise ValueError(f"Depth shape {depth.shape} differs from RGB {rgb.shape[:2]}")
+            if not np.isfinite(depth).all() or (depth < 0).any():
+                raise ValueError("Depth must be finite, nonnegative metres; zero means missing")
+            depth = np.ascontiguousarray(depth)
+        obs = ObservationTensor.from_numpy(rgb, depth, np.asarray(K, dtype=np.float32)).cuda()
         det = make_detections_from_object_data([ObjectData(label=self.label, bbox_modal=bbox)]).cuda()
         with torch.no_grad():
             out, _ = self._estimator.run_inference_pipeline(obs, detections=det, **self._params)
@@ -238,7 +290,105 @@ class MegaPoseRGB:
         return out.poses[0].detach().cpu().numpy().astype(np.float64)
 
 
-__all__ = ["M3TTracker", "MegaPoseRGB"]
+class FoundationPoseRGBD:
+    """Model-based FoundationPose (official NVlabs code; refiner 2023-10-28-18-33-37, scorer 2024-01-11-20-02-45).
+
+    estimate(rgb, K, mask, depth_m) -> global single-view registration (rotation hypotheses refined, then ranked).
+    track(rgb, K, depth_m)          -> refines the previous pose on the next frame: no mask, no re-detection, no
+                                       loss signal, so it can drift or follow the wrong surface silently.
+    Both return 4x4 camera_from_object for the mesh as given (metres). rgb is uint8 HxWx3 RGB; depth_m is float
+    metres on the RGB pixel grid (zero = missing). One real camera per instance, no multi-view fusion.
+    symmetry_tfs (N x 4 x 4, identity included) only removes equivalent rotation hypotheses at registration.
+    The mesh is rendered with its own texture/vertex colours; an untextured mesh is rendered uniform grey.
+    max_batch caps how many hypotheses the refiner and scorer crop and encode at once (GPU memory only: same
+    hypotheses, weights and ranking over all of them; None = the official all-at-once batches).
+
+    Runs inside container sia-foundationpose (see external/FoundationPose, weights linked from
+    checkpoints/foundationpose). The container needs LD_LIBRARY_PATH to start with /usr/lib because the image
+    ships empty libcuda stubs that otherwise shadow the injected driver libraries.
+    """
+
+    requires_depth = True
+
+    def __init__(self, mesh_path, symmetry_tfs=None, est_refine_iter=5, track_refine_iter=2, max_batch=64):
+        self.mesh_path = Path(mesh_path)
+        if not self.mesh_path.exists():
+            raise FileNotFoundError(self.mesh_path)
+        self.symmetry_tfs = None if symmetry_tfs is None else np.asarray(symmetry_tfs, dtype=np.float64).reshape(-1, 4, 4)
+        self.est_refine_iter, self.track_refine_iter = int(est_refine_iter), int(track_refine_iter)
+        if max_batch is not None and int(max_batch) < 1:
+            raise ValueError("max_batch must be a positive int or None")
+        self.max_batch = None if max_batch is None else int(max_batch)
+        self._est = None
+        self.last_score = None  # ranking score of the selected hypothesis at the last estimate(); not a calibrated confidence
+        self.n_hypotheses = None
+
+    def _load(self):
+        repo = Path(__file__).resolve().parents[1] / "external" / "FoundationPose"
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        try:
+            import logging, tempfile
+            import torch
+            import trimesh
+            import nvdiffrast.torch as dr
+            import estimater
+        except ImportError as e:
+            raise ImportError("FoundationPose not importable; run inside container sia-foundationpose") from e
+        if not torch.cuda.is_available():
+            raise RuntimeError("FoundationPoseRGBD requires CUDA")
+        logging.getLogger().setLevel(logging.WARNING)  # the official code logs every step at INFO
+        mesh = trimesh.load(self.mesh_path, force="mesh")
+        scorer, refiner = estimater.ScorePredictor(), estimater.PoseRefinePredictor()
+        scorer.max_batch = refiner.max_batch = self.max_batch
+        self._est = estimater.FoundationPose(
+            model_pts=mesh.vertices, model_normals=mesh.vertex_normals, symmetry_tfs=self.symmetry_tfs, mesh=mesh,
+            scorer=scorer, refiner=refiner, glctx=dr.RasterizeCudaContext(),
+            debug=0, debug_dir=tempfile.mkdtemp(prefix="foundationpose_"))
+        self.n_hypotheses = int(len(self._est.rot_grid))
+
+    @staticmethod
+    def _inputs(rgb_uint8, K, depth_m):
+        rgb = np.ascontiguousarray(rgb_uint8)
+        if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError(f"rgb must be uint8 HxWx3, got {rgb.dtype} {rgb.shape}")
+        if depth_m is None:
+            raise ValueError("FoundationPose requires depth in metres aligned to RGB")
+        depth = np.ascontiguousarray(depth_m, dtype=np.float32)
+        if depth.shape != rgb.shape[:2]:
+            raise ValueError(f"Depth shape {depth.shape} differs from RGB {rgb.shape[:2]}")
+        if not np.isfinite(depth).all() or (depth < 0).any():
+            raise ValueError("Depth must be finite, nonnegative metres; zero means missing")
+        K = np.asarray(K, dtype=np.float64)
+        if K.shape != (3, 3):
+            raise ValueError("K must be 3x3")
+        return rgb, K, depth
+
+    def estimate(self, rgb_uint8, K, mask, depth_m):
+        """Register from scratch; also (re)starts the track. Raises if the mask has no usable depth."""
+        if self._est is None:
+            self._load()
+        rgb, K, depth = self._inputs(rgb_uint8, K, depth_m)
+        mask = np.asarray(mask).astype(bool)
+        if mask.shape != depth.shape:
+            raise ValueError(f"Mask shape {mask.shape} differs from depth {depth.shape}")
+        self._est.pose_last = None
+        pose = self._est.register(K=K, rgb=rgb, depth=depth, ob_mask=mask, iteration=self.est_refine_iter)
+        if self._est.pose_last is None:  # official code returns a translation-only guess here; never report it as a pose
+            raise RuntimeError("fewer than 4 masked pixels with valid depth after erosion; no registration")
+        self.last_score = float(self._est.scores[0])
+        return np.asarray(pose, dtype=np.float64).reshape(4, 4)
+
+    def track(self, rgb_uint8, K, depth_m):
+        """Refine the previous pose on a new frame. Requires a successful estimate() first."""
+        if self._est is None or self._est.pose_last is None:
+            raise RuntimeError("FoundationPoseRGBD.track() before a successful estimate()")
+        rgb, K, depth = self._inputs(rgb_uint8, K, depth_m)
+        pose = self._est.track_one(rgb=rgb, depth=depth, K=K, iteration=self.track_refine_iter)
+        return np.asarray(pose, dtype=np.float64).reshape(4, 4)
+
+
+__all__ = ["M3TTracker", "MegaPoseRGB", "FoundationPoseRGBD"]
 
 
 # ----------------------------------------------------------------------------- runner
