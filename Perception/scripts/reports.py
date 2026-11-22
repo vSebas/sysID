@@ -9,7 +9,7 @@ Units: mm, deg, s, friction coefficient; world = robot base.
 import io, base64, json, re
 from pathlib import Path
 import numpy as np
-from common import CFG, VIEWS, path, rel, write_json, summary
+from common import CFG, VIEWS, path, rel, write_json, summary, clip_file
 
 FR = CFG['friction']
 GROUP_COLOURS = {'collection226': '#1f77b4', 'collection227': '#ff7f0e', 'collection223/run16': '#2ca02c', 'collection223/run5': '#9467bd', 'collection223/run6': '#8c564b',
@@ -94,6 +94,63 @@ def pose_numbers(clips, dd, checks, robot_raw, robot_corr):
     return dict(clips=len(clips), phases=phases, phases_pooled=pooled, rest_flat=flat, rest_jitter_mm={k: summary(v) for k, v in jitter.items()}, lr_distance_mm=lr,
                 settings={k: dict(v, days=sorted(v['days'])) for k, v in settings.items()}, d2=d2, velocity_fits=vel, depth=dd['by_day_camera'],
                 shifts_mm={f'{c} {v}': s for (c, v), s in dd['shifts_mm'].items()}, planes=dd['planes'], correction=checks, robot=dict(raw=robot_raw, corrected=robot_corr))
+
+
+def analysis_plot(C, shifts, file=None):
+    """The analysis check image of a clip (CLIP_FILES analysis_check, in analysis/): time series of both cameras before the analysis (left column: every estimated raw pose in the world
+    frame) and after it (right column: accepted samples only, symmetry-resolved and depth-corrected). Rows: box centre x, y, z (mm), heading of
+    the box long axis in the table plane (deg, drawn continuous; a 180 degree flip shows as a step of 180) and speed (before: difference of neighbouring raw samples;
+    after: the local velocity fit). Phases shaded; in the left column the samples the analysis rejects are crossed out."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import series
+    shade = {'pre_release': '#e4e4f7', 'flight': '#ffd8d8', 'slide': '#fff2c0', 'rest': '#ddf2dd', 'moving': '#eeeeee', 'motion_unsplit': '#eeeeee'}
+    corrected = series.correct_depth(C, shifts, write=False)
+    def heading(T, use):   # continuous over the plotted samples (no jump where the angle passes +-180), last sample within +-180
+        h = np.full(len(T), np.nan)
+        if use.any():
+            u = np.degrees(np.unwrap(np.arctan2(T[use, 1, 0], T[use, 0, 0])))
+            h[use] = u - 360 * np.round(u[-1] / 360)
+        return h
+    fig, ax = plt.subplots(5, 2, figsize=(12, 11), sharex=True, sharey='row')
+    t0 = C['tL'][0]
+    for a in ax.ravel():
+        for k in range(C['n']):
+            lo = C['tL'][k] - t0 - (0.017 if k == 0 else (C['tL'][k] - C['tL'][k - 1]) / 2)
+            hi = C['tL'][k] - t0 + (0.017 if k == C['n'] - 1 else (C['tL'][k + 1] - C['tL'][k]) / 2)
+            a.axvspan(lo, hi, color=shade.get(C['phase'][k], 'white'), lw=0)
+        a.grid(alpha=.3)
+        a.tick_params(labelsize=8)
+    for name, m in C['methods'].items():
+        v, col = m['cam'], ('tab:blue' if m['cam'] == 'left' else 'tab:red')
+        t, ok, acc = m['t'] - t0, m['ok'], m['acc']
+        raw, bad = m['T'], m['ok'] & ~m['acc']
+        speed_raw = np.r_[np.nan, np.linalg.norm(np.diff(raw[:, :3, 3], axis=0), axis=1) / np.diff(m['t'])]
+        before = [raw[:, 0, 3] * 1e3, raw[:, 1, 3] * 1e3, raw[:, 2, 3] * 1e3, heading(raw, ok), speed_raw]
+        for i, y in enumerate(before):
+            ax[i, 0].plot(t[ok], y[ok], 'o-', ms=3.5, lw=.8, color=col, label=f'{v} camera')
+            ax[i, 0].plot(t[bad], y[bad], 'x', ms=9, mew=1.6, color='k', label='rejected by the analysis' if v == 'left' else None)
+        if v in corrected:
+            T = corrected[v][0]
+            after = [T[:, 0, 3] * 1e3, T[:, 1, 3] * 1e3, T[:, 2, 3] * 1e3, heading(T, acc), np.linalg.norm(m['vvel'], axis=1)]
+            for i, y in enumerate(after):
+                ax[i, 1].plot(t[acc], y[acc], 'o-', ms=3.5, lw=.8, color=col, label=f'{v} camera, shifted {corrected[v][2]:.1f} mm toward it')
+    for i, lab in enumerate(('x (mm)', 'y (mm)', 'z, up (mm)', 'heading of the long axis (deg)', 'speed (m/s)')):
+        ax[i, 0].set_ylabel(lab, fontsize=9)
+    ax[0, 0].set_title('before: raw FoundationPose poses in the robot frame', fontsize=10)
+    ax[0, 1].set_title('after: accepted, flips resolved, depth corrected (speed = velocity fit)', fontsize=10)
+    for j in (0, 1):
+        ax[4, j].set_xlabel('s since the first frame of the clip (each camera at its own capture time)', fontsize=9)
+        ax[0, j].legend(fontsize=7, loc='best')
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for p, c in shade.items() if p in set(C['phase'])]
+    fig.legend(handles, [p for p in shade if p in set(C['phase'])], loc='lower center', ncol=6, fontsize=8, title='phase', title_fontsize=8)
+    fig.suptitle(f"{C['rec']['clip']} ({C['rec']['source']}, {C['rec']['setting']})", fontsize=11)
+    fig.tight_layout(rect=(0, 0.045, 1, 0.98))
+    file = Path(file) if file else clip_file(C['o'], 'analysis_check', make=True)
+    fig.savefig(file, dpi=100)
+    plt.close(fig)
+    return file
 
 
 def plot_clip(C):
@@ -216,9 +273,10 @@ def throw_figure(obs_t, obs_p, sims, title):
     return b64(fig)
 
 
-def friction_numbers(fdir):
-    """Everything the friction report states, from the saved files of one friction folder."""
-    fdir = Path(fdir)
+def friction_numbers(fdir, adir=None):
+    """Everything the friction report states, from the saved files of one friction folder and the analysis summary (adir/depth_correction.json,
+    adir default paths.analysis)."""
+    fdir, adir = Path(fdir), Path(adir) if adir else path(CFG['paths']['analysis'])
     plan = json.loads((fdir / 'plan.json').read_text())
     pred = json.loads((fdir / 'fits' / 'predictions.json').read_text()) if (fdir / 'fits' / 'predictions.json').exists() else {}
     th = {t['clip']: t for t in plan['variants']['corr_left']['throws']}
@@ -248,9 +306,12 @@ def friction_numbers(fdir):
         m = re.match(r'(\d+(?:\.\d+)?) ms / gain', t['setting'])
         if t['usable'] and m and t.get('decel_mu') is not None:
             x.append(float(m.group(1))); y.append(t['decel_mu'])
-    A = np.c_[x, np.ones(len(x))]
-    cc = np.linalg.lstsq(A, y, rcond=None)[0]
-    se = float(np.sqrt(np.sum((np.array(y) - A @ cc) ** 2) / (len(x) - 2) * np.linalg.inv(A.T @ A)[0, 0]))
+    exposure = None   # a/g against exposure: needs at least 3 throws at 2 or more exposures (the practice set has one throw)
+    if len(x) >= 3 and len(set(x)) >= 2:
+        A = np.c_[x, np.ones(len(x))]
+        cc = np.linalg.lstsq(A, y, rcond=None)[0]
+        se = float(np.sqrt(np.sum((np.array(y) - A @ cc) ** 2) / (len(x) - 2) * np.linalg.inv(A.T @ A)[0, 0]))
+        exposure = dict(throws=len(x), exposures_ms=sorted(set(x)), slope_per_ms=round(float(cc[0]), 4), slope_se=round(se, 4))
     trays = json.loads((fdir / 'trays.json').read_text()) if (fdir / 'trays.json').exists() else {}
     staged = json.loads((fdir / 'tray_fit' / 'staged.json').read_text()) if (fdir / 'tray_fit' / 'staged.json').exists() else []
     tray_fits = {}
@@ -260,19 +321,18 @@ def friction_numbers(fdir):
             tray_fits[nm] = {o: (lambda s: dict(friction=round(float(s['friction']), 4), cost=round(float(s['cost']), 3), rms_mm=round(s['throws'][0]['rms_position_m'] * 1000, 2),
                                                  rms_deg=round(s['throws'][0]['rms_rotation_deg'], 2)))(json.loads(f.read_text()))
                              for o in ('eki', 'cem') if (f := fdir / 'tray_fit' / nm / o / 'summary.json').exists()}
-    dc = json.loads((fdir / 'depth_correction.json').read_text()) if (fdir / 'depth_correction.json').exists() else None
+    dc = json.loads((adir / 'depth_correction.json').read_text()) if (adir / 'depth_correction.json').exists() else None
     return dict(plan=plan['plan'], throws=list(th.values()), fits=fits, pairs=pairs, decel_first_pass=ag(fp['train']), groups=groups,
-                exposure=dict(throws=len(x), exposures_ms=sorted(set(x)), slope_per_ms=round(float(cc[0]), 4), slope_se=round(se, 4)),
-                predictions=pred, trays=trays, tray_staged=staged, tray_fits=tray_fits, depth_correction=dc)
+                exposure=exposure, predictions=pred, trays=trays, tray_staged=staged, tray_fits=tray_fits, depth_correction=dc)
 
 
-def friction_report(fdir, out):
-    """friction_report.{html,json} in `out` from the friction folder `fdir`."""
+def friction_report(fdir, out, adir=None):
+    """friction_report.{html,json} in `out` from the friction folder `fdir` and the analysis summary in `adir` (default paths.analysis)."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     fdir, out = Path(fdir), Path(out)
-    N = friction_numbers(fdir)
+    N = friction_numbers(fdir, adir)
     write_json(out / 'friction_report.json', N)
     th = {t['clip']: t for t in N['throws']}
     fp, F1, pr = N['plan']['first_pass'], N['fits'].get('first_pass', {}), N['predictions'].get('corr_left') or {}
@@ -286,8 +346,9 @@ def friction_report(fdir, out):
                  f'{c["median_rms_mm"]:.1f} mm / {c["median_rms_deg"]:.1f} deg (CEM).' + (f' Deceleration check (a/g per throw): median {ag["median"]:.2f}, middle half {ag["p25"]:.2f}-{ag["p75"]:.2f}.'
                                                                                           if ag else '') + '</li>')
     ex = N['exposure']
-    S.append(f'<li class="m"><b>Exposure</b>: per-throw a/g changes by {ex["slope_per_ms"]:+.3f} +- {ex["slope_se"]:.3f} per ms over {ex["throws"]} throws at '
-             f'{", ".join(f"{v:g}" for v in ex["exposures_ms"])} ms.</li>')
+    if ex:
+        S.append(f'<li class="m"><b>Exposure</b>: per-throw a/g changes by {ex["slope_per_ms"]:+.3f} +- {ex["slope_se"]:.3f} per ms over {ex["throws"]} throws at '
+                 f'{", ".join(f"{v:g}" for v in ex["exposures_ms"])} ms.</li>')
     if pr.get('holdout'):
         H = pr['holdout']
         S.append('<li class="m"><b>Held-out throws</b> (forecast from the measured start, EKI friction): ' + '; '.join(

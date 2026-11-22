@@ -4,6 +4,12 @@
 
 paths:
   data: data                      # raw recordings data/<collectionNNN>/<run> (read-only)
+  inputs: results/inputs          # capture_settings.json (all runs) and one <clip set>.json selection per clip set
+  clips: results/clips            # <clip set>/<clip>/: input.json + prepare/, poses/, analysis/ (layout: scripts/common.py CLIP_FILES; each clip set names its folder below)
+  analysis: results/analysis      # default --out of analyse: depth_correction.json (the analysis summary), read by report friction (--analysis)
+  friction: results/friction      # default --out of friction / report friction
+  pose_report: results/pose_report   # default --out of report pose
+  overview: results/overview      # default --out of overview
   sysid_scripts: ../SysID/scripts # optimizers.py (EKI, CEM) used by scripts/video_sysid.py
   gpu_lock: /tmp/sia_perception_gpu.lock   # shared lock of every GPU job on this machine (not a pipeline file)
 
@@ -23,47 +29,47 @@ containers:
 # `clip_name` give their source run, sub-folder and clip name.
 clip_sets:
   collection226_228:
-    selection: results/collection226_228_libero_exposure_inputs/selection.json
-    capture_settings: [results/collection226_228_libero_exposure_inputs/capture_settings.json]
-    folder: results/dense_fp_2026-11-20/collection226_228
+    selection: results/inputs/collection226_228.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection226_228
   collection221_223:
-    selection: results/collection221_223_libero_exposure_inputs/selection.json
-    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
-    folder: results/dense_fp_2026-11-20/collection221_223
+    selection: results/inputs/collection221_223.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection221_223
   collection223_first:
-    selection: results/collection223_libero_exposure_inputs/selection_first_throws.json
-    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
-    folder: results/dense_fp_2026-11-20/collection223
+    selection: results/inputs/collection223_first.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection223
     source: collection223/run{run}
     folder_name: run{run}
     clip_name: collection223_run{run}_first
     only: [11, 12, 14, 16]          # the other first throws of that selection were not carried into the dense run
     flight_rows: {11: [16, 16], 12: [18, 19], 14: [16, 16], 16: [17, 19]}   # clip indices [first, last] of flight, labelled from the left-view frames (no release/landing label)
   collection223_repeat2:
-    selection: results/collection223_libero_exposure/repeat2_inputs/repeat2_selection.json
-    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
-    folder: results/dense_fp_2026-11-20/collection223/repeat2
+    selection: results/inputs/collection223_repeat2.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection223/repeat2
     source: collection223/run{run}
     folder_name: run{run}
     clip_name: collection223_run{run}_repeat2
     only: [12, 16]
     flight_rows: {12: [6, 7], 16: [8, 10]}
   collection223_repeat3:
-    selection: results/collection223_libero_exposure/repeat3_inputs/repeat3_selection.json
-    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
-    folder: results/dense_fp_2026-11-20/collection223/repeat3
+    selection: results/inputs/collection223_repeat3.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection223/repeat3
     source: collection223/run{run}
     folder_name: run{run}
     clip_name: collection223_run{run}_repeat3
     only: [12, 16]
     flight_rows: {12: [6, 6], 16: [8, 9]}
   collection224_robot:              # robot accuracy check only (box held in the gripper); not a throw set
-    selection: results/collection224_robot_accuracy_inputs/selection.json
-    capture_settings: [results/collection221_223_libero_exposure_inputs/capture_settings.json]
-    folder: results/collection224_robot_accuracy
+    selection: results/inputs/collection224_robot.json
+    capture_settings: [results/inputs/capture_settings.json]
+    folder: results/clips/collection224_robot
 
 prepare:
-  max_clip_s: 2.5                   # upper bound on end_s - start_s
+  long_clip_s: 2.5                  # clips longer than this are prepared as given, with a note (no upper bound)
   depth_scale_m_per_unit: 0.001     # ASSUMED from the earlier live SDK readback; not saved with the recordings
   depth_offset_limit_ms: 40         # a depth frame whose capture differs from its colour frame by more is zeroed (missing)
   sam2_checkpoint: checkpoints/sam2.1_hiera_tiny.pt
@@ -74,6 +80,7 @@ poses:                              # FoundationPose register: one independent r
   threads: 4
   seed: 0
   timeout_s: 3600                   # per container call; the call is killed (process group) when it runs over, still holding the GPU lock
+  table_filter: {enabled: false, margin_mm: 8, min_pixels: 300}   # on: mask pixels < margin_mm above the clip's own raw table plane are dropped before FoundationPose (poses.table_filter); off = every stored run
 
 analysis:
   gap_ms: 90                        # capture gap of one camera that splits fit and jump segments
@@ -87,6 +94,25 @@ analysis:
     pixel_step: 4
     frames: 6
     box_margin_px: 25
+
+checks:                             # stage checks: OK / WARNING lines at the end of each stage; a WARNING never stops a stage or changes a result.
+                                    # Thresholds from the stored data (2026-11-22): 24 source recordings, 61 clips, 50 hand throws, 19 friction fits
+  frames_lost_share: 0.175          # overview, per camera: frames the sensor made but the recording never saved; all lose 13-18% (camera faster than the loop); p95 0.173
+  capture_gap_ms: 230               # overview, per camera: longest gap between saved captures; median 134 ms, p95 230 ms, max 235 ms
+  empty_mask_rows: 0                # prepare, per camera: rows with an empty mask; none in the 61 stored clips
+  mask_area_ratio: 1.53             # prepare: largest area ratio of neighbouring masks while the box is still or sliding; median 1.06, p95 1.53 (54 clips)
+  table_px_share_rest: {left: 0.16, right: 0.24}   # prepare: rest mask pixels < poses.table_filter.margin_mm above the clip's own table; p95 per camera (51 clips)
+  rows_without_pose: 0              # poses, per camera: rows without a pose; none in the 61 stored clips
+  below_table_rest_mm: 6.3          # poses: lowest box corner under the clip's own raw table plane at rest; p5 of the per-clip lowest corners is -6.3 mm
+  slide_rows_rejected: {left: 1, right: 3}         # analyse, per camera: slide rows rejected by the plausibility tests; p95 per camera (50 throws)
+  rest_height_mm: [5.7, 12.3]       # analyse: resting box centre above the board plane after the depth correction; middle 95% of the stored throws, median 10.0
+  lr_distance_rest_mm: 5.8          # analyse: median left/right distance at rest after the depth correction; p95 of the stored throws (median 3.8)
+  slide_speed_rise_m_s: 0.16        # analyse: largest rise of the left-camera slide speed between neighbouring rows; p95 of the stored throws (median 0.01)
+  fit_rms_position_mm: 2.9          # friction, per throw: fit position RMS; p95 of the 69 throws of the stored EKI fits (the CEM throws: median 5 mm)
+  fit_rms_rotation_deg: 4.3         # friction, per throw: fit rotation RMS; p95 of the same EKI throws
+  eki_cem_friction_difference: 0.03 # friction: the two first-pass pairs (15 throws) differ by at most 0.030; pairs of 2-5 throws by 0.02-0.37
+  eki_cem_cost_ratio: 2.0           # friction: the stored pairs split into 1.4-1.9x and 2.6-5.8x, CEM never lower; above 2x the higher-cost search fell short
+  fit_vs_deceleration: 0.1          # friction: first-pass fits lie within 0.063 of the median deceleration estimate of their throws; 2-5 throw fits up to 0.28
 
 depth_correction:                   # each pose moved toward its own camera by one range per camera and calibration (median table range error)
   kind: constant range shift along the line of sight

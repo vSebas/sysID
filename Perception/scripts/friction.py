@@ -13,7 +13,7 @@ fits/predictions.json + predictions_<variant>.npz, trays.json, tray_fit/<slide>.
 import json, os, subprocess, sys
 from pathlib import Path
 import numpy as np
-from common import CFG, ROOT, VIEWS, path, rel, write_json, d2_resolve, summary
+from common import CFG, ROOT, VIEWS, path, rel, write_json, d2_resolve, summary, clip_file
 
 F = CFG['friction']
 G = F['model']['gravity_m_s2']
@@ -52,14 +52,14 @@ def rot_velocity(t, R, seg, window=5):
 def observation_series(C, variant):
     """(positions [n,3], rotations [n,3,3], accepted [n], times [n]) in the world frame: the left camera (corr_left / uncorr_left) or the fused
     left+right corrected series (mean position, chordal mean rotation after putting the right rotation on the left one's D2 branch, mean time)."""
-    zl = np.load(C['o'] / 'foundationpose_register_left_d2resolved_depthcorr.npz')
+    zl = np.load(clip_file(C['o'], 'corrected', 'left'))
     t = C['methods']['FP-L']['t']
     if variant == 'corr_left':
         return zl['poses_world'][:, :3, 3], zl['poses_world'][:, :3, :3], zl['accepted'].astype(bool), t
     if variant == 'uncorr_left':
-        raw = np.load(C['o'] / 'foundationpose_register_left_d2resolved.npz')
+        raw = np.load(clip_file(C['o'], 'resolved', 'left'))
         return raw['poses_world_resolved'][:, :3, 3], raw['poses_world_resolved'][:, :3, :3], raw['accepted'].astype(bool), t
-    zr = np.load(C['o'] / 'foundationpose_register_right_d2resolved_depthcorr.npz')
+    zr = np.load(clip_file(C['o'], 'corrected', 'right'))
     acc = zl['accepted'].astype(bool) & zr['accepted'].astype(bool)
     p = 0.5 * (zl['poses_world'][:, :3, 3] + zr['poses_world'][:, :3, 3])
     R = zl['poses_world'][:, :3, :3].copy()
@@ -287,6 +287,51 @@ def run_fits(out, names):
         print('FIT', n, 'exit', rc, flush=True)
 
 
+def fit_checks(out):
+    """Friction checks of every fit in DIR/fits (thresholds: checks in the config): each throw's fit error (position and rotation RMS); EKI
+    against CEM on the same throws, both the friction and the final cost (both report the best candidate of the same whitened cost, so the
+    clearly higher cost is a search that did not get as far, and its result is the one to distrust); and each fit's friction against the plain
+    deceleration estimate of its throws (median decel_mu of plan.json: constant deceleration fitted to the measured positions, no simulator)."""
+    from common import check
+    K, out = CFG['checks'], Path(out)
+    plan = json.loads((out / 'plan.json').read_text()) if (out / 'plan.json').exists() else {}
+    fits = {}
+    for f in sorted((out / 'fits').glob('*/*/summary.json')):
+        fits.setdefault(f.parent.parent.name, {})[f.parent.name] = json.loads(f.read_text())
+    res = []
+    for name, by in fits.items():
+        for opt, s in sorted(by.items()):
+            rms = {t['name']: (t['rms_position_m'] * 1000, t['rms_rotation_deg']) for t in s['throws']}
+            bad = sorted((v for v in rms.items() if v[1][0] > K['fit_rms_position_mm'] or v[1][1] > K['fit_rms_rotation_deg']), key=lambda v: -v[1][0])
+            show = bad[:3] if len(rms) > 1 else list(rms.items())
+            res.append(check('fit error per throw (RMS)', not bad, (f'{len(bad)} of {len(rms)} throws above it' + (': ' if bad else '') if len(rms) > 1 else '')
+                             + ', '.join(f'{c} {mm:.1f} mm {deg:.1f} deg' for c, (mm, deg) in show) + (', ...' if len(bad) > 3 else ''),
+                             f"at most {K['fit_rms_position_mm']:g} mm and {K['fit_rms_rotation_deg']:g} deg per throw",
+                             rel(out / 'fits' / name / opt) + '/<throw>_fit.png', f'{name}/{opt}', 'fits', x={c: [round(a, 2), round(b, 2)] for c, (a, b) in rms.items()}))
+        if 'eki' in by and 'cem' in by:
+            e, c = by['eki'], by['cem']
+            dmu, (hi, lo) = abs(e['friction'] - c['friction']), (('cem', 'eki') if c['cost'] > e['cost'] else ('eki', 'cem'))
+            ratio = by[hi]['cost'] / by[lo]['cost']
+            res.append(check('EKI and CEM friction agree', dmu <= K['eki_cem_friction_difference'], f"EKI {e['friction']:.3f}, CEM {c['friction']:.3f} (difference {dmu:.3f})",
+                             f"at most {K['eki_cem_friction_difference']:g} apart", rel(out / 'fits' / name), name, 'fits', x=round(dmu, 4)))
+            ok = ratio <= K['eki_cem_cost_ratio']
+            res.append(check('EKI and CEM final cost', ok, f"EKI {e['cost']:.1f}, CEM {c['cost']:.1f}: {hi.upper()} {ratio:.1f}x higher"
+                             + ('' if ok else f"; the {hi.upper()} search did not get as close as {lo.upper()}: trust {lo.upper()} ({by[lo]['friction']:.3f}), "
+                                              f"distrust {hi.upper()} ({by[hi]['friction']:.3f})"),
+                             f"within {K['eki_cem_cost_ratio']:g}x of each other; both report the best candidate of the same cost", rel(out / 'fits' / name), name, 'fits',
+                             x=round(ratio, 3)))
+        for opt, s in sorted(by.items()):
+            th = {t['clip']: t for t in plan['variants'][plan['configs'][f'{name}_{opt}']['variant']]['throws']} if f'{name}_{opt}' in plan.get('configs', {}) else {}
+            dec = [th[t['name']]['decel_mu'] for t in s['throws'] if th.get(t['name'], {}).get('decel_mu') is not None]
+            md = float(np.median(dec)) if dec else None
+            res.append(check('fitted friction against the plain deceleration estimate', md is None or abs(s['friction'] - md) <= K['fit_vs_deceleration'],
+                             (f"fit {s['friction']:.3f}, deceleration estimate {md:.3f} (" + (f'median of {len(dec)} throws)' if len(dec) > 1 else 'one throw)'))
+                             if dec else 'not checked (no deceleration estimate in plan.json)',
+                             f"at most {K['fit_vs_deceleration']:g} apart", f"{rel(out / 'plan.json')} (decel_mu per throw) and {rel(out / 'fits' / name / opt)}",
+                             f'{name}/{opt}', 'fits', x=None if md is None else round(s['friction'] - md, 4)))
+    return res
+
+
 # --------------------------------------------------------------------------------------------------------------------- forecasts (container side)
 def stop_of(t, xy, final):
     d = np.linalg.norm(xy - final, axis=1)
@@ -409,7 +454,7 @@ def tray_clip(C):
     slides (relative speed above tray.slide_speed_m_s for >= 3 samples) with their simulator-free incline estimates (kinetic from the acceleration
     along the incline, static from tan(tilt at onset)). Held by hand: world series only."""
     from series import local_fit
-    z = np.load(C['o'] / 'foundationpose_register_left_d2resolved_depthcorr.npz')
+    z = np.load(clip_file(C['o'], 'corrected', 'left'))
     Pw, acc, t = z['poses_world'], z['accepted'].astype(bool), C['methods']['FP-L']['t']
     out = dict(clip=C['rec']['clip'], source=C['run'], setting=C['rec']['setting'], motion=C['rec']['motion'], rows=int(C['n']), accepted=int(acc.sum()),
                phases={str(k): int(v) for k, v in zip(*np.unique(C['phase'], return_counts=True))}, duration_s=round(float(t[-1] - t[0]), 3))
@@ -489,7 +534,7 @@ def tray_stage(clips, out):
             if n_slide < T_['min_slide_samples']:
                 staged.append(dict(rec, status=f'not evaluated: {n_slide} slide samples before the stop (< {T_["min_slide_samples"]})'))
                 continue
-            Pw = np.load(C['o'] / 'foundationpose_register_left_d2resolved_depthcorr.npz')['poses_world']
+            Pw = np.load(clip_file(C['o'], 'corrected', 'left'))['poses_world']
             Tee, info = ee_at(C['run'], t)
             Fm, _, _ = floor_frame(Tee, Pw, np.flatnonzero(acc)[:5])
             inwin = np.zeros(C['n'], bool)

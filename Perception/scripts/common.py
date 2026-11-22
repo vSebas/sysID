@@ -15,6 +15,31 @@ D2 = [np.diag(d).astype(float) for d in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-
 D2_NAMES = ['identity', 'rot180_x', 'rot180_y', 'rot180_z']
 
 
+# Clip folder layout, the one place that names the files of a clip (relative to <clip>/, {view} = left | right). The record input.json stays at
+# the top; each stage writes into its own subfolder: prepare/ (clips.py), poses/ (poses.py), analysis/ (series.py, reports.analysis_plot).
+CLIP_FILES = dict(
+    record='input.json',                       # cameras, review labels, selection entry (written last by prepare: its presence = prepared)
+    images='prepare/images.npz',               # rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right (BGR)
+    depth='prepare/depth.npz',                 # raw aligned depth of the same rows, validity flags
+    masks='prepare/masks_{view}.npz',          # SAM2 masks, packed bits
+    mask_check='prepare/mask_check.jpg',
+    poses='poses/{view}.npz',                  # FoundationPose register: poses_cam (object-in-own-camera), completed, errors, config
+    poses_log='poses/{view}.json',             # progress report of the same run
+    pose_check='poses/pose_check.jpg',
+    review_video='poses/review_{view}.mp4',    # overlay videos of the 2026-11-20 dense run (existing clips only)
+    resolved='analysis/{view}_resolved.npz',   # world-frame series, D2 symmetry resolved, plausibility labels
+    corrected='analysis/{view}_corrected.npz', # the resolved series with the per-camera depth correction
+    analysis_check='analysis/analysis_check.png')
+
+
+def clip_file(clip, key, view=None, make=False):
+    """Path of one file of a clip folder (CLIP_FILES[key], {view} filled in); make=True creates its stage subfolder, for writing."""
+    f = Path(clip) / CLIP_FILES[key].format(view=view)
+    if make:
+        f.parent.mkdir(parents=True, exist_ok=True)
+    return f
+
+
 def load_config(path=None):
     import yaml
     return yaml.safe_load(Path(path or ROOT / 'configs/pipeline.yaml').read_text())
@@ -65,6 +90,29 @@ def write_json(p, obj):
     tmp = p.with_name(p.name + '.part')
     tmp.write_text(json.dumps(clean(obj), indent=1, allow_nan=False))
     os.replace(tmp, p)
+
+
+def check(name, ok, value, expect, look=None, item=None, unit='clips', x=None):
+    """One stage check in plain words: what was measured (value), what was expected, OK or not, and the check image or file to open when it is
+    not OK (look). item = the clip, throw or fit it belongs to (None: the whole stage); x = the raw number(s), for the record."""
+    return dict(name=name, ok=bool(ok), value=value, expect=expect, look=look, item=item, unit=unit, x=x)
+
+
+def print_checks(stage, results):
+    """The check block that ends a stage (thresholds: the checks section of the config). A check over up to three items (clips, throws or fits)
+    prints one line per item; over more items, a line for each flagged item and then one total line. A WARNING only says where to look: it never
+    stops the stage and never changes a result."""
+    tag = lambda ok: 'OK     ' if ok else 'WARNING'
+    line = lambda r: (f"  {tag(r['ok'])} {r['item'] + ': ' if r['item'] else ''}{r['name']}: {r['value']} (expected {r['expect']})"
+                      + ('' if r['ok'] or not r['look'] else f"; look at {r['look']}"))
+    print(f'CHECKS {stage}: {sum(not r["ok"] for r in results)} warning(s) in {len(results)} check(s)', flush=True)
+    for name in dict.fromkeys(r['name'] for r in results):
+        rs = [r for r in results if r['name'] == name]
+        bad = [r for r in rs if not r['ok']]
+        for r in (rs if len(rs) <= 3 else bad):
+            print(line(r))
+        if len(rs) > 3:
+            print(f"  {tag(not bad)} {name}: {len(bad)} of {len(rs)} {rs[0]['unit']} flagged (expected {rs[0]['expect']})", flush=True)
 
 
 @contextmanager
