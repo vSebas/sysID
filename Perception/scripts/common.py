@@ -21,15 +21,24 @@ CLIP_FILES = dict(
     record='input.json',                       # cameras, review labels, selection entry (written last by prepare: its presence = prepared)
     images='prepare/images.npz',               # rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right (BGR)
     depth='prepare/depth.npz',                 # raw aligned depth of the same rows, validity flags
+    depth_lag='prepare/depth_lag.npz',         # optional (config depth_lag): the lag-corrected depth (correct stage), never written over depth.npz
     masks='prepare/masks_{view}.npz',          # SAM2 masks, packed bits
+    tray_masks='prepare/tray_masks_{view}.npz',   # tray clips with a tray prompt: SAM2 masks of the tray, packed bits
     mask_check='prepare/mask_check.jpg',
+    depth_check='prepare/depth_check.jpg',     # the depth under the masks as height above the clip's own table plane
     poses='poses/{view}.npz',                  # FoundationPose register: poses_cam (object-in-own-camera), completed, errors, config
     poses_log='poses/{view}.json',             # progress report of the same run
+    poses_lag='poses/{view}_lag.npz',          # the same on the lag-corrected depth (config depth_lag on), next to the as-recorded poses
+    poses_lag_log='poses/{view}_lag.json',
     pose_check='poses/pose_check.jpg',
     review_video='poses/review_{view}.mp4',    # overlay videos of the 2026-11-20 dense run (existing clips only)
     resolved='analysis/{view}_resolved.npz',   # world-frame series, D2 symmetry resolved, plausibility labels
     corrected='analysis/{view}_corrected.npz', # the resolved series with the per-camera depth correction
-    analysis_check='analysis/analysis_check.png')
+    analysis_check='analysis/analysis_check.png',
+    tray_planes='analysis/tray_{view}.npz',    # tray clips: the tray floor plane per row from that camera's depth inside the tray mask
+    tray_check='analysis/tray_check.jpg',      # the tray and box masks and the fitted floor over the frames
+    tray='analysis/tray.npz',                  # tray clips: tray pose, box in the tray frame, slips, impacts, path-edge stops (friction trays)
+    tray_plot='analysis/tray_series.png')
 
 
 def clip_file(clip, key, view=None, make=False):
@@ -46,6 +55,22 @@ def load_config(path=None):
 
 
 CFG = load_config(os.environ.get('PERCEPTION_CONFIG'))
+
+
+def lag_on():
+    """Config depth_lag.enabled: poses register on the lag-corrected depth (prepare/depth_lag.npz) into poses/<view>_lag.npz, and analyse and
+    friction read those poses. Off (the default): prepare/depth.npz and poses/<view>.npz, as every stored result."""
+    return bool((CFG.get('depth_lag') or {}).get('enabled'))
+
+
+def depth_key():
+    """CLIP_FILES key of the depth the pose and analysis stages use."""
+    return 'depth_lag' if lag_on() else 'depth'
+
+
+def poses_key(log=False):
+    """CLIP_FILES key of the poses the pose stage writes and the later stages read (log=True: its progress report)."""
+    return ('poses_lag' if lag_on() else 'poses') + ('_log' if log else '')
 
 
 def path(p):
@@ -113,6 +138,14 @@ def print_checks(stage, results):
             print(line(r))
         if len(rs) > 3:
             print(f"  {tag(not bad)} {name}: {len(bad)} of {len(rs)} {rs[0]['unit']} flagged (expected {rs[0]['expect']})", flush=True)
+
+
+def write_image(f, im, quality=85):
+    """Write a check image as JPEG; raises instead of returning a path that was never written (cv2 returns False, e.g. above 65,500 px)."""
+    import cv2
+    if not cv2.imwrite(str(f), im, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+        raise RuntimeError(f'could not write {f} ({im.shape[1]} x {im.shape[0]} px)')
+    return f
 
 
 @contextmanager

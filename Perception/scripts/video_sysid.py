@@ -7,6 +7,7 @@ Usage (paths in the config are resolved relative to the config file; scripts/fri
 
 Supports: static_table (the z = 0 half-space of the table frame, gravity -z) and moving_plane (the box on a prescribed moving plane: native
 stepping in the plane frame with zero model gravity and the fictitious wrench of support.moving_plane, mapped back to the world frame).
+Body: the box (default) or, with box.shape {kind: cylinder, radius_m, height_m}, an upright cylinder (axis z, 8 contact points; static_table only).
 Observations: accepted rows (valid_pose & post_release_candidate & fit_eligible inside each throw's frame interval); rejected rows are masked,
 never interpolated. The simulator runs at the fixed step dt and is sampled at the actual capture times. Optional NPZ keys
 initial_linear_velocity_table / initial_angular_velocity_table give the start velocities of the first accepted row (local fits); without them
@@ -22,7 +23,7 @@ import numpy as np,yaml
 from scipy.spatial.transform import Rotation,Slerp
 
 REJECTED=1e6   # EKI treats an all-1e6 residual vector as a rejected candidate (see optimizer_extensions.search)
-MOVING=("moving_plane",)
+MOVING=("moving_plane","moving_tray")
 
 def load_config(path):
     path=Path(path);cfg=yaml.safe_load(path.read_text());cfg["_dir"]=path.parent;cfg["_path"]=path;return cfg
@@ -46,8 +47,13 @@ def load_throws(cfg):
         dims=d["box_dimensions_m"];com=str(d["com_assumption"])
         if not np.allclose(dims,cfg["box"]["dimensions_m"],atol=1e-6):raise ValueError(f"box dimensions differ: NPZ {dims.tolist()} vs config {cfg['box']['dimensions_m']}")
         if com!=cfg["box"]["com"]:raise ValueError(f"COM convention differs: NPZ '{com}' vs config '{cfg['box']['com']}'")
-        out=[];moving=support_kind(cfg) in MOVING
-        if moving and str(d["support_kind"])!="moving_plane":raise ValueError("config support.kind is moving_plane but the NPZ is not a staged moving-plane file")
+        out=[];kind=support_kind(cfg);moving=kind in MOVING;geom=None
+        if moving and str(d["support_kind"])!="moving_plane":raise ValueError(f"config support.kind is {kind} but the NPZ is not a staged moving-plane file")
+        if kind=="moving_tray":   # the tray as fixed convex collision parts (floor, walls, lip) in the asset frame
+            from support.moving_plane import read_collision_parts
+            gpath=str(resolve(cfg,cfg["support"]["collision_geometry"]));g=read_collision_parts(gpath);want=cfg["support"].get("collision_geometry_sha256")
+            if want and want!=g["parts_sha256"]:raise ValueError(f"collision geometry {gpath}: parts_sha256 differs from the one in the config")
+            geom=dict(collision_geometry=gpath,collision_geometry_sha256=g["parts_sha256"],collision_parts=int(g["part_count"]))
         for name,spec in cfg["throws"].items():
             lo,hi=spec["frames"];rows=(d["throw_index"]==spec["index"])&d["valid_pose"]&d["post_release_candidate"]&(d["frame_ids"]>=lo)&(d["frame_ids"]<hi)
             if "fit_eligible" in d.files:rows&=d["fit_eligible"].astype(bool)
@@ -63,7 +69,9 @@ def load_throws(cfg):
                 if np.isfinite(v0).all() and np.isfinite(w0).all():rec.update(v0_fit=v0.astype(float),w0_fit=w0.astype(float))
             if moving:   # tray samples around the interval + gravity in the world frame; tray frame shifted to the interval's plane offset (z = 0 on the floor)
                 pad=float((cfg["support"].get("tray_sample_pad_s",0.6)));ta=d["capture_times_seconds"];m=d["tray_valid"].astype(bool)&(ta>=t[0]-pad)&(ta<=t[-1]+pad)
-                k=int(np.flatnonzero(d["interval_index"]==spec["index"])[0]);off=np.eye(4);off[2,3]=float(d["interval_plane_offset_m"][k]);rec["plane_offset_m"]=float(d["interval_plane_offset_m"][k])
+                k=int(np.flatnonzero(d["interval_index"]==spec["index"])[0]);off=np.eye(4)
+                if kind=="moving_plane":off[2,3]=float(d["interval_plane_offset_m"][k]);rec["plane_offset_m"]=float(d["interval_plane_offset_m"][k])
+                else:rec.update(geom)   # moving_tray: unshifted asset poses (the geometry carries the floor)
                 rec.update(tray_t=ta[m],tray_poses=d["tray_world_from_tray"][m]@off,gravity_world=d["gravity_world"].astype(float),tray_source=str(d["tray_source"]))
             out.append(rec)
     return out
@@ -94,29 +102,39 @@ def unpack(theta,guesses):
     return friction,states
 
 # ----------------------------------------------------------------------------- SIMPLE scene (imports deferred so validation runs without it)
-def make_box_simulator(dims,mass,friction,gravity):
-    """Free-flyer box against the z = 0 half-space; four contact points per pair, Coulomb cone with the given friction."""
+def make_box_simulator(dims,mass,friction,gravity,support=None,shape=None):
+    """Free-flyer box against a static support: the z = 0 half-space (static table / moving plane) or, with `support` = load_collision_parts(...),
+    one static geometry and one box-part collision pair per convex tray part (no half-space then). Same contact settings and friction cone everywhere.
+    shape = box.shape of the config: {kind: cylinder, radius_m, height_m} makes the body an upright cylinder (coal.Cylinder, axis z) with 8 contact points
+    (4 leave it sinking and tilting at rest); None = the box."""
     import coal,pinocchio as pin,simple
     lx,ly,lz=[float(v) for v in dims];model=pin.Model();model.gravity.linear[:]=[0.,0.,-float(gravity)]
     joint=model.addJoint(0,pin.JointModelFreeFlyer(),pin.SE3.Identity(),"box_joint")
-    model.appendBodyToJoint(joint,pin.Inertia.FromBox(float(mass),lx,ly,lz),pin.SE3.Identity())   # uniform density: COM at the geometric centre
+    cyl=bool(shape) and shape.get("kind")=="cylinder";r_h=(float(shape["radius_m"]),float(shape["height_m"])) if cyl else None
+    model.appendBodyToJoint(joint,pin.Inertia.FromCylinder(float(mass),*r_h) if cyl else pin.Inertia.FromBox(float(mass),lx,ly,lz),pin.SE3.Identity())   # uniform density: COM at the geometric centre
     geometry=pin.GeometryModel()
-    box_id=geometry.addGeometryObject(pin.GeometryObject("box",joint,pin.SE3.Identity(),coal.Box(lx,ly,lz)))
-    floor_id=geometry.addGeometryObject(pin.GeometryObject("table",0,pin.SE3.Identity(),coal.Halfspace(0.,0.,1.,0.)));geometry.addCollisionPair(pin.CollisionPair(box_id,floor_id))
-    sim=simple.Simulator(model,geometry);sim.constraints_problem.setMaxNumberOfContactsPerCollisionPair(4)
+    box_id=geometry.addGeometryObject(pin.GeometryObject("box",joint,pin.SE3.Identity(),coal.Cylinder(*r_h) if cyl else coal.Box(lx,ly,lz)))
+    if support is None:
+        floor_id=geometry.addGeometryObject(pin.GeometryObject("table",0,pin.SE3.Identity(),coal.Halfspace(0.,0.,1.,0.)));geometry.addCollisionPair(pin.CollisionPair(box_id,floor_id))
+    else:
+        for k,shape in enumerate(support["shapes"]):   # one pair per part: SIMPLE keeps a single contact patch (one normal) per collision pair
+            geometry.addCollisionPair(pin.CollisionPair(box_id,geometry.addGeometryObject(pin.GeometryObject(f"tray_part_{k}",0,pin.SE3.Identity(),shape))))
+    sim=simple.Simulator(model,geometry);sim.constraints_problem.setMaxNumberOfContactsPerCollisionPair(8 if cyl else 4)
     for contact in sim.constraints_problem.frictional_point_constraint_models:contact.extract().set=pin.CoulombFrictionCone(float(friction))
     sim.admm_constraint_solver_settings.max_iter=1000;sim.admm_constraint_solver_settings.absolute_precision=1e-6;sim.admm_constraint_solver_settings.relative_precision=1e-6
     return model,sim
 
-def lowest_vertex_z(position,quaternion,dims):
+def lowest_vertex_z(position,quaternion,dims,shape=None):
     R=Rotation.from_quat(quaternion).as_matrix();h=np.array(dims)/2
+    if shape and shape.get("kind")=="cylinder":   # lowest point of the rim: half height along the tilted axis plus the radius times the axis tilt
+        az=abs(float(R[2,2]));return float(position[2]-float(shape["height_m"])/2*az-float(shape["radius_m"])*np.sqrt(max(0.,1.-az*az)))
     corners=np.array([[sx*h[0],sy*h[1],sz*h[2]] for sx in (-1,1) for sy in (-1,1) for sz in (-1,1)])
     return float((corners@R.T+position)[:,2].min())
 
 def rollout(cfg,friction,state,duration):
     """Native SIMPLE stepping with zero applied wrench. Returns (times, q[N,7]) at the fixed step."""
     import pinocchio as pin
-    model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,cfg["gravity_m_s2"])
+    model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,cfg["gravity_m_s2"],shape=cfg["box"].get("shape"))
     dt=float(cfg["dt"]);steps=int(np.ceil(duration/dt))+1
     q=np.r_[state["position"],state["quaternion"]];R=pin.Quaternion(q[3:7]).toRotationMatrix()
     v=np.r_[R.T@state["linear_velocity"],R.T@state["angular_velocity"]]   # free-flyer velocities live in the body frame
@@ -126,27 +144,34 @@ def rollout(cfg,friction,state,duration):
     return np.arange(steps+1)*dt,qs
 
 def predict(cfg,throw,friction,state):
-    """Simulated trajectory (times, q[N,7]) for one throw from an initial state: static table = fixed plane with the model gravity; moving plane =
-    native stepping in the plane frame with zero model gravity and the fictitious wrench of support.moving_plane, mapped back to the world frame
-    at the step times (the tray kinematics table is built once per throw and process)."""
-    if support_kind(cfg) not in MOVING:return rollout(cfg,friction,state,throw["times"][-1])
-    from support.moving_plane import TrayKinematics,world_to_tray_state,rollout_relative,box_inertia,tray_to_world
+    """World-frame simulated trajectory (times, q[N,7]) for one throw from a world initial state: static table = fixed plane with the model
+    gravity; moving plane = native stepping in the tray frame with zero model gravity and the fictitious wrench of support.moving_plane,
+    mapped back to the world (camera) frame at the step times. The tray kinematics table is built once per throw and process. moving_tray: identical
+    stepping in the (unshifted) asset frame against the cached convex tray parts instead of the plane."""
+    kind=support_kind(cfg)
+    if kind not in MOVING:return rollout(cfg,friction,state,throw["times"][-1])
+    if cfg["box"].get("shape"):raise ValueError("box.shape (cylinder) is supported with support.kind static_table only")
+    from support.moving_plane import TrayKinematics,world_to_tray_state,rollout_relative,box_inertia,tray_to_world,load_collision_parts
+    geom=load_collision_parts(throw["collision_geometry"]) if kind=="moving_tray" else None
     dt=float(cfg["dt"]);steps=int(np.ceil(throw["times"][-1]/dt))+1
     if "_tab" not in throw:
         kin=TrayKinematics(throw["tray_t"],throw["tray_poses"],**(cfg["support"].get("smoothing") or {}));throw["_tab"]=kin.at(throw["t_start"]+np.arange(steps+1)*dt)
     tab=throw["_tab"];k0={k:tab[k][0] for k in ("R","p","v0","omega")};Rb=Rotation.from_quat(state["quaternion"]).as_matrix()
     r,Q,u,w=world_to_tray_state(state["position"],Rb,state["linear_velocity"],state["angular_velocity"],k0)
-    model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,0.)   # gravity enters through the wrench, rotated into the tray frame
+    model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,0.,geom)   # gravity enters through the wrench, rotated into the tray frame
     def step(q,v,tau,h):sim.step(q,v,tau,h);return sim.qnew.copy(),sim.vnew.copy()
     m=cfg["box"]["mass_kg"];qs,_=rollout_relative(step,np.r_[r,Rotation.from_matrix(Q).as_quat()],np.r_[u,w],tab,m,box_inertia(m,cfg["box"]["dimensions_m"]),throw["gravity_world"],dt,steps)
     p,R=tray_to_world(qs[:,:3],Rotation.from_quat(qs[:,3:7]).as_matrix(),tab);return np.arange(steps+1)*dt,np.c_[p,Rotation.from_matrix(R).as_quat()]
 
 def initial_clearance(cfg,throw,state):
-    """Lowest box vertex above the support plane at the initial state (table frame, or the plane frame for a moving plane)."""
-    if support_kind(cfg) not in MOVING:return lowest_vertex_z(state["position"],state["quaternion"],cfg["box"]["dimensions_m"])
-    from support.moving_plane import TrayKinematics,world_to_tray_state
+    """Lowest box vertex above the support plane at the initial state (table frame, or the tray/plane frame for a moving plane); moving_tray: signed coal
+    distance between the box (asset-frame relative pose) and the nearest convex tray part (negative = deepest penetration), never the plane z."""
+    kind=support_kind(cfg)
+    if kind not in MOVING:return lowest_vertex_z(state["position"],state["quaternion"],cfg["box"]["dimensions_m"],cfg["box"].get("shape"))
+    from support.moving_plane import TrayKinematics,world_to_tray_state,load_collision_parts,tray_clearance
     if "_kin0" not in throw:throw["_kin0"]={k:v[0] for k,v in TrayKinematics(throw["tray_t"],throw["tray_poses"],**(cfg["support"].get("smoothing") or {})).at(throw["t_start"]).items()}
     r,Q,_,_=world_to_tray_state(state["position"],Rotation.from_quat(state["quaternion"]).as_matrix(),state["linear_velocity"],state["angular_velocity"],throw["_kin0"])
+    if kind=="moving_tray":return tray_clearance(load_collision_parts(throw["collision_geometry"]),r,Q,cfg["box"]["dimensions_m"])
     return lowest_vertex_z(r,Rotation.from_matrix(Q).as_quat(),cfg["box"]["dimensions_m"])
 
 def sample(times,qs,t_obs):
@@ -267,7 +292,7 @@ def report(cfg,throws,result,guesses,seconds,version):
     summary=dict(status="calibration fit; conditional on the recorded stereo scale, uniform-density COM and the assumed residual weights",
         friction=friction,friction_bounds=cfg["friction"]["bounds"],cost=float(result.cost),evaluations=int(result.nfev),optimizer=result.method,message=str(result.message),
         population_size=getattr(result,"population_size",None),ensemble_trace=getattr(result,"ensemble_trace",None),throws=per_throw,
-        mass_kg_assumed=cfg["box"]["mass_kg"],mass_status=cfg["box"].get("mass_status","assumed"),box_dimensions_m=cfg["box"]["dimensions_m"],dt=cfg["dt"],observation_weights=cfg["observation_weights"],
+        mass_kg_assumed=cfg["box"]["mass_kg"],mass_status=cfg["box"].get("mass_status","assumed"),box_dimensions_m=cfg["box"]["dimensions_m"],shape=cfg["box"].get("shape"),dt=cfg["dt"],observation_weights=cfg["observation_weights"],
         initial_state_bounds=cfg["initial_state"],start_tolerance_m=start_tolerance(cfg),simple_version=version,seconds=seconds,seed=cfg["optimizer"].get("seed"),parallel=getattr(result,"parallel",None),
         support=cfg.get("support") or dict(kind="static_table"),optimizer_settings=cfg["optimizer"],generated=time.strftime("%Y-%m-%dT%H:%M:%S"),
         notes=["Observations: accepted rows inside the configured intervals; rejected rows masked, no interpolation of observations.",

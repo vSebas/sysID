@@ -12,18 +12,22 @@ Selection JSON (one per clip set, see configs/pipeline.yaml clip_sets):
 {"time_base": "step_start", "note": "...",
  "runs": [{"source": "collection226/run1", "clip": "hand80_c226r1", "start_s": 5.499, "end_s": 6.45, "seed_row": 150,
            "settings": {"exposure": 80, "gain": 80},                       # must equal the capture-settings record (null/null = auto)
-           "prompts": {"left": {"box": [x0, y0, x1, y1], "positive": [[x, y]], "negative": [[x, y]]}, "right": {...}},   # pixels of the seed row
+           "prompts": {"left": {"box": [x0, y0, x1, y1], "positive": [[x, y]], "negative": [[x, y]],    # pixels of the seed row
+                                "tray": {"box": [...], "positive": [...], "negative": [...]}},      # optional (tray clips): the tray's own prompt
+                       "right": {...}},
            "motion_intervals_s": [[5.55, 6.05]], "release_landing_s": [5.66, 5.84],   # review labels on the time_base clock
            "calibration_from": "collection223/run11",                      # optional: metadata.yml of another run (run without its own)
+           "segment": "slow tilt",                                          # optional (tray clips): kind of motion, a review label for the tray report
            "note": "..."}]}
 A clip name starts with what moves the box (hand, tray, dust, robot), e.g. hand60_c227r1a; the analysis takes the motion type from it.
 The seed row is the distinct row closest to start_s; the clip runs from it to the last distinct row with clock <= end_s; SAM2 is prompted on the
-seed row of each view and propagated forward.
+seed row of each view and propagated forward (the box, and with a tray prompt also the tray, each on its own); long clips in chunks of
+prepare.sam2_chunk_frames rows, each chunk seeded with the last mask of the one before.
 """
 import hashlib, json, os, re, tempfile, time
 from pathlib import Path
 import numpy as np
-from common import CFG, ROOT, VIEWS, path, rel, write_json, clip_file
+from common import CFG, CLIP_FILES, ROOT, VIEWS, path, rel, write_json, write_image, clip_file
 
 PREP = CFG['prepare']
 SOURCE_FILES = ('metadata.yml', 'trajectory.hdf5', 'left_color.mp4', 'right_color.mp4', 'left_depth.npz', 'right_depth.npz')
@@ -106,12 +110,13 @@ def timing(src, ts, gap_ms=60.0, gaps=False):
     return lines
 
 
-def overview(src, out, period_s=1.0, gap_ms=60.0, gaps=False):
+def overview(src, out, period_s=1.0, gap_ms=60.0, gaps=False, window=None):
     """Overview of one recording for choosing clips by eye. Prints the timing summary (timing(); gaps=True with every gap above gap_ms), then
     writes two review aids, both left | right, brightened for viewing only, labelled with the step_start time and row: <run>.mp4, every row
     at full size, written at the recording's mean loop rate so the player time is close to the step_start time, each view marked when its row
     repeats the previous capture or follows a capture gap > 60 ms; and <run>.jpg, a contact sheet with one pair every period_s for readers
-    that cannot play a video, each tile listing the gaps per view up to the next tile."""
+    that cannot play a video, each tile listing the gaps per view up to the next tile. With window = (t0, t1) (step_start clock) only an extra
+    contact sheet of that stretch is written, <run>_<t0>-<t1>s.jpg, and no video."""
     import cv2
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -125,49 +130,54 @@ def overview(src, out, period_s=1.0, gap_ms=60.0, gaps=False):
         gap[v][new] = np.r_[0.0, d]
     caps = {v: cv2.VideoCapture(str(src / f'{v}_color.mp4')) for v in VIEWS}
     n = min(int(caps['left'].get(cv2.CAP_PROP_FRAME_COUNT)), len(t))
-    want = sorted({int(np.argmin(abs(t - x))) for x in np.arange(0, t[-1], period_s)})
+    lo, hi = window or (0, t[-1])
+    want = sorted({int(np.argmin(abs(t - x))) for x in np.arange(lo, hi, period_s)})
+    end = min(int(np.argmin(abs(t - hi))), n - 1)
     name = f'{src.parent.name}_{src.name}'
+    sheet_name = f'{name}_{lo:g}-{hi:g}s.jpg' if window else f'{name}.jpg'
     font, yellow, red, grey = cv2.FONT_HERSHEY_SIMPLEX, (0, 255, 255), (0, 0, 255), (200, 200, 200)
     raw = out / f'{name}.raw.mp4'   # OpenCV writes MPEG-4; ffmpeg (when installed) turns it into H.264, which every player opens
-    video = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*'mp4v'), (len(t) - 1) / t[-1], (1280, 480))
+    video = None if window else cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*'mp4v'), (len(t) - 1) / t[-1], (1280, 480))
     tiles = []
-    for j in range(n):
+    for j in range(end + 1):
         ims = {}
         for v, c in caps.items():
             ok, im = c.read()
             ims[v] = im if ok else np.zeros((480, 640, 3), np.uint8)
         pair = np.hstack([ims[v] for v in VIEWS])
         pair = cv2.convertScaleAbs(pair, alpha=min(4.0, 90.0 / max(pair.mean(), 1)), beta=0)
-        frame = pair.copy()
-        cv2.putText(frame, f'{t[j]:.3f} s  row {j}', (8, 26), font, 0.8, yellow, 2)
-        for k, v in enumerate(VIEWS):
-            g = gap[v][j]
-            mark = (f'{v}: repeated frame', grey) if np.isnan(g) else (f'{v}: gap {g:.0f} ms before this frame', red) if g > 60 else (v, yellow)
-            cv2.putText(frame, mark[0], (k * 640 + 8, 470), font, 0.6, mark[1], 2)
-        video.write(frame)
+        if video is not None:
+            frame = pair.copy()
+            cv2.putText(frame, f'{t[j]:.3f} s  row {j}', (8, 26), font, 0.8, yellow, 2)
+            for k, v in enumerate(VIEWS):
+                g = gap[v][j]
+                mark = (f'{v}: repeated frame', grey) if np.isnan(g) else (f'{v}: gap {g:.0f} ms before this frame', red) if g > 60 else (v, yellow)
+                cv2.putText(frame, mark[0], (k * 640 + 8, 470), font, 0.6, mark[1], 2)
+            video.write(frame)
         if j in want:
-            nxt = want[want.index(j) + 1] if j != want[-1] else n - 1
+            nxt = want[want.index(j) + 1] if j != want[-1] else end
             tile = cv2.resize(pair, (640, 240))
             cv2.putText(tile, f'{t[j]:.1f}s r{j}', (4, 16), font, 0.5, yellow, 1)
             count = {v: int((gap[v][j + 1:nxt + 1] > 60).sum()) for v in VIEWS}
             if any(count.values()):
                 cv2.putText(tile, 'gaps ' + ' '.join(f'{v[0].upper()}{c}' for v, c in count.items()), (4, 34), font, 0.5, red, 1)
             tiles.append(tile)
-    video.release()
-    import shutil, subprocess
-    final = out / f'{name}.mp4'
-    if shutil.which('ffmpeg') and subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(raw), '-c:v', 'libx264', '-crf', '20', '-pix_fmt', 'yuv420p',
-                                               str(final)]).returncode == 0:
-        raw.unlink()
-    else:
-        raw.replace(final)
+    if video is not None:
+        video.release()
+        import shutil, subprocess
+        final = out / f'{name}.mp4'
+        if shutil.which('ffmpeg') and subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(raw), '-c:v', 'libx264', '-crf', '20', '-pix_fmt',
+                                                   'yuv420p', str(final)]).returncode == 0:
+            raw.unlink()
+        else:
+            raw.replace(final)
     rows = (len(tiles) + 3) // 4
     sheet = np.zeros((rows * 240, 4 * 640, 3), np.uint8)
     for k, im in enumerate(tiles):
         sheet[(k // 4) * 240:(k // 4 + 1) * 240, (k % 4) * 640:(k % 4 + 1) * 640] = im
-    cv2.imwrite(str(out / f'{name}.jpg'), sheet, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    cv2.imwrite(str(out / sheet_name), sheet, [cv2.IMWRITE_JPEG_QUALITY, 70])
     return dict(run=f'{src.parent.name}/{src.name}', duration_s=round(float(t[-1]), 2), rows=len(t), video_frames=n,
-                gaps_over_60ms={v: int((gap[v] > 60).sum()) for v in VIEWS}, video=f'{name}.mp4', sheet=f'{name}.jpg')
+                gaps_over_60ms={v: int((gap[v] > 60).sum()) for v in VIEWS}, video=None if window else f'{name}.mp4', sheet=sheet_name)
 
 
 def overview_checks(src):
@@ -192,13 +202,16 @@ def prepare_checks(rec):
     """Prepare checks of one prepared clip, from its files, so clips kept from earlier runs are checked too (thresholds: checks in the config):
     rows with an empty mask; the largest mask-area ratio between neighbouring rows while the box is still or sliding (in the hand or in the air
     its outline changes fast for real); and at rest the share of mask pixels at table depth, i.e. less than poses.table_filter.margin_mm above
-    the table plane of the clip's own raw depth (poses.table_plane; the depth is there at this stage, so the check needs no later one)."""
+    the table plane of the clip's own raw depth (poses.table_plane; the depth is there at this stage, so the check needs no later one). A clip
+    with tray masks also gets the rows with an empty tray mask and the largest tray-mask area ratio between neighbouring rows. A proposed entry
+    (overview --propose) also gets a WARNING until a reviewer sets reviewed: true (with the exceptions it still lists), and the largest gap
+    between its mask centroids and the proposal's backward SAM2 track on the common rows."""
     from common import check
     from poses import table_filter
     from series import phases
     K, o = CFG['checks'], path(rec['folder'])
     meta, im, dz = json.loads(clip_file(o, 'record').read_text()), np.load(clip_file(o, 'images')), np.load(clip_file(o, 'depth'))
-    ph = phases(meta, im['step_start_s'], len(im['rows']), rec['motion'], rec.get('flight_rows'))
+    ph = phases(meta, im['step_start_s'], len(im['rows']), rec['motion'])
     still, rest = [k for k in range(len(ph)) if ph[k] in ('slide', 'rest', 'before')], [k for k in range(len(ph)) if ph[k] == 'rest']
     empty, jump, share = {}, {}, {}
     for v in VIEWS:
@@ -223,6 +236,38 @@ def prepare_checks(rec):
         out.append(check('mask pixels at table depth at rest', all(s is None or s <= S[v] for v, s in share.items()),
                          ', '.join(f'{v} {100 * s:.0f}%' if s is not None else f'{v} not checked (no table plane)' for v, s in share.items()),
                          'at most ' + ', '.join(f'{100 * S[v]:g}% {v}' for v in VIEWS), look, rec['clip'], x=share))
+    pr = rec['entry'].get('proposal')
+    if pr is not None:   # proposed entries (overview --propose) are used only after review: reviewed true, set by hand in the selection file
+        ok = rec['entry'].get('reviewed') is True
+        out.append(check('proposed entry reviewed', ok, 'reviewed' if ok else 'not reviewed; exceptions still listed: ' + ('; '.join(pr.get('exceptions') or []) or 'none'),
+                         'reviewed: true in the selection entry (set by the reviewer)', pr.get('image'), rec['clip']))
+    bt = (pr or {}).get('back_track')
+    if bt:   # proposed entries: the masks from the seed prompt must follow the box the proposal tracked back from its rest
+        at, dev = {int(r): i for i, r in enumerate(bt['rows'])}, {}
+        for v in VIEWS:
+            masks = np.unpackbits(np.load(clip_file(o, 'masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640)
+            d = []
+            for k, r in enumerate(im['rows']):
+                q = bt[v][at[int(r)]] if int(r) in at else None
+                ys, xs = np.nonzero(masks[k])
+                if q and q[0] is not None and len(xs):
+                    d.append(float(np.hypot(xs.mean() - q[0], ys.mean() - q[1])))
+            dev[v] = max(d) if d else None
+        out.append(check('masks follow the proposal (forward SAM2 against its backward track)', all(x is not None and x <= K['proposal_track_px'] for x in dev.values()),
+                         ', '.join(f'{v} largest centroid gap {x:.0f} px' if x is not None else f'{v} no common row' for v, x in dev.items()),
+                         f"at most {K['proposal_track_px']:g} px per camera", f"{look} and {(rec['entry'].get('proposal') or {}).get('image')}", rec['clip'], x=dev))
+    if all(clip_file(o, 'tray_masks', v).exists() for v in VIEWS):   # tray clips: the tray masks, every row (the tray moves little between rows)
+        tempty, tjump = {}, {}
+        for v in VIEWS:
+            area = np.unpackbits(np.load(clip_file(o, 'tray_masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480 * 640).sum(1).astype(float)
+            tempty[v] = int((area == 0).sum())
+            r = [(max(a, b) / min(a, b), k) for k, (a, b) in enumerate(zip(area, area[1:])) if min(a, b) > 0]
+            tjump[v] = max(r) if r else None
+        T = K['tray_mask_area_ratio']
+        out += [check('rows with an empty tray mask', max(tempty.values()) == 0, ', '.join(f'{v} {k} of {len(area)}' for v, k in tempty.items()), 'none', look, rec['clip'], x=tempty),
+                check('tray mask area change between neighbouring rows', all(j is None or j[0] <= T for j in tjump.values()),
+                      ', '.join(f'{v} {j[0]:.2f}x (clip indices {j[1]}-{j[1] + 1})' if j else f'{v} not checked' for v, j in tjump.items()), f'at most {T:g}x',
+                      look, rec['clip'], x={v: j and round(j[0], 3) for v, j in tjump.items()})]
     return out
 
 
@@ -271,8 +316,8 @@ def setting_label(record, exposure, gain):
 
 
 def motion_of(clip):
-    """What moves the box in a clip, from the start of its name: hand..., tray..., dust... or robot... (old collection223_* clips are hand throws)."""
-    m = re.match('|'.join(MOTION), 'hand' if clip.startswith('collection223_') else clip)
+    """What moves the box in a clip, from the start of its name: hand..., tray..., dust... or robot...."""
+    m = re.match('|'.join(MOTION), clip)
     if not m:
         raise SystemExit(f'clip name {clip!r} must start with what moves the box: {", ".join(MOTION)} (for example hand60_c227r1a)')
     return MOTION[m.group(0)]
@@ -286,36 +331,28 @@ def clip_set(set_name):
 
 
 def clip_index(set_name):
-    """Records of one clip set: clip, source, folder, date (metadata started_at), motion (from the clip-name prefix), setting and the review
-    labels the analysis needs."""
+    """Records of one clip set, in selection order: clip, source, folder (<set folder>/<clip>), date (metadata started_at), motion (from the
+    clip-name prefix), setting and the selection entry."""
     import yaml
     cs = clip_set(set_name)
     sel = json.loads(path(cs['selection']).read_text())
     records = [r for f in cs.get('capture_settings', []) if path(f).exists() for r in json.loads(path(f).read_text())['recordings']]
     out = []
     for e in sel['runs']:
-        if 'run' in e:   # old collection223 entry: run number only
-            if e['run'] not in cs.get('only', [e['run']]):
-                continue
-            src, folder, clip = cs['source'].format(run=e['run']), cs['folder_name'].format(run=e['run']), cs['clip_name'].format(run=e['run'])
-        else:
-            src, folder, clip = e['source'], e['clip'], e['clip']
+        src, clip = e['source'], e['clip']
         own = run_dir(src) / 'metadata.yml'
         meta_file = own if own.exists() else run_dir(e.get('calibration_from') or src) / 'metadata.yml'
         meta = yaml.safe_load(meta_file.read_text()) if meta_file.exists() else {}
         rec = capture_record(records, src)
         st = setting_label(rec, e['settings']['exposure'], e['settings']['gain'])
-        out.append(dict(clip=clip, source=src, folder=rel(path(cs['folder']) / folder), set=set_name, date=str(meta.get('started_at', ''))[:10],
-                        motion=motion_of(clip), setting=st['label'], exposure_ms=st['exposure_ms'], gain=st['gain'], how_known=st['how_known'],
-                        flight_rows=(cs.get('flight_rows') or {}).get(e.get('run')), entry=e))
+        out.append(dict(clip=clip, source=src, folder=rel(path(cs['folder']) / clip), set=set_name, date=str(meta.get('started_at', ''))[:10],
+                        motion=motion_of(clip), setting=st['label'], exposure_ms=st['exposure_ms'], gain=st['gain'], how_known=st['how_known'], entry=e))
     return out
 
 
 def all_clips(sets=None):
-    """Records of several clip sets (default: every set except the robot check). Old collection223 clips come last, ordered by run (stable),
-    which is the order the stored friction fits were built in."""
-    recs = [r for s in (sets or [k for k in CFG['clip_sets'] if k != 'collection224_robot']) for r in clip_index(s)]
-    return [r for r in recs if 'run' not in r['entry']] + sorted((r for r in recs if 'run' in r['entry']), key=lambda r: r['entry']['run'])
+    """Records of several clip sets (default: every set except the robot check), in config order, each set in its selection order."""
+    return [r for s in (sets or [k for k in CFG['clip_sets'] if k != 'collection224_robot']) for r in clip_index(s)]
 
 
 # --------------------------------------------------------------------------------------------------------------------- preparation
@@ -337,14 +374,38 @@ def check_entry(e, records):
     if (e['settings']['exposure'], e['settings']['gain']) != expected:
         raise ValueError(f'{where}: settings {e["settings"]} differ from the capture-settings record {expected} (exposure in 100 us units)')
     for v in VIEWS:
-        p = e['prompts'][v]
-        if p.get('box') is None and not p.get('positive'):
-            raise ValueError(f'{where} {v}: SAM2 prompt needs a box or a positive click')
+        tray = e['prompts'][v].get('tray')
+        for what, p in [('box', e['prompts'][v])] + ([('tray', tray)] if tray else []):
+            if p.get('box') is None and not p.get('positive'):
+                raise ValueError(f'{where} {v}: SAM2 prompt of the {what} needs a box or a positive click')
     return rec
 
 
+PREPARED_FROM = ('source', 'clip', 'start_s', 'end_s', 'seed_row', 'settings', 'prompts', 'motion_intervals_s', 'release_landing_s', 'calibration_from')
+
+
+def entry_changes(record, e):
+    """Fields of the selection entry e that differ from the entry a prepared clip was made from (its input.json record): the fields prepare
+    bakes into a clip (PREPARED_FROM; the tray prompt is part of prompts). A seed_row the entry states is compared with the seed row the clip
+    was prepared with (start_s decides the seed when it is not stated), and an empty label list equals a missing one. Review notes, segment,
+    reviewed and the proposal block are not baked in and are not compared."""
+    old = record['selection']['entry']
+    same = lambda k, a, b: (b is None or b == record['seed_row']) if k == 'seed_row' else \
+        (a or None) == (b or None) if k in ('motion_intervals_s', 'release_landing_s', 'calibration_from') else a == b
+    return [k for k in PREPARED_FROM if not same(k, old.get(k), e.get(k))]
+
+
+def depth_frame_shift():
+    """prepare.depth_frame_shift per camera, in frames (0 where not set: clips prepared before the setting existed had no shift)."""
+    s = PREP.get('depth_frame_shift') or {}
+    return {v: int(s.get(v, 0)) for v in VIEWS}
+
+
 def plan_clip(e, time_base):
-    """Rows, capture times, depth validity and timestamp diagnostics of one selection entry (nothing written)."""
+    """Rows, capture times, depth validity and timestamp diagnostics of one selection entry (nothing written). With a depth frame shift k
+    (prepare.depth_frame_shift) a row's depth is its camera's depth frame k captures later by the frame counter; when that frame was never
+    saved (a capture gap) or lies past the recording's end, the row gets no depth (zeroed and flagged, as over depth_offset_limit_ms), never a
+    frame from another time. The RGB-depth offset test stays on the row's own recorded colour/depth pair."""
     import cv2, yaml
     src = run_dir(e['source'])
     meta_src = run_dir(e.get('calibration_from') or e['source'])
@@ -372,6 +433,15 @@ def plan_clip(e, time_base):
     times = clocks['left_color_capture'][rows]
     offsets = {v: ts[f'cam_{v}_color_hw_ts'][rows] - ts[f'cam_{v}_depth_hw_ts'][rows] for v in VIEWS}   # ms, colour minus depth
     valid = {v: np.abs(offsets[v]) <= PREP['depth_offset_limit_ms'] for v in VIEWS}
+    shift, depth_rows, gone = depth_frame_shift(), {}, {}
+    for v in VIEWS:   # the trajectory row holding each row's depth frame, k captures later by this camera's depth frame counter
+        frame = ts[f'cam_{v}_depth_hw_frame']
+        u, first = np.unique(frame, return_index=True)
+        want = frame[rows] + shift[v]
+        i = np.minimum(np.searchsorted(u, want), len(u) - 1)
+        gone[v] = u[i] != want
+        depth_rows[v] = np.where(gone[v], rows, first[i]) if shift[v] else rows
+        valid[v] = valid[v] & ~gone[v]
     camera_offset_ms = ts['cam_right_color_hw_ts'][rows] - ts['cam_left_color_hw_ts'][rows]
     idx = lambda lo, hi: [int(k) for k in np.flatnonzero((clock[rows] >= lo) & (clock[rows] <= hi))]
     pct = lambda x: [round(float(np.percentile(np.abs(x), q)), 3) for q in (50, 95, 100)]
@@ -379,9 +449,10 @@ def plan_clip(e, time_base):
                 clip_capture_dt_ms_median_max=[round(float(np.median(np.diff(times)) * 1e3), 2), round(float(np.max(np.diff(times)) * 1e3), 2)],
                 right_minus_left_capture_ms_abs_p50_p95_max=pct(camera_offset_ms))
     depth = {v: dict(rgb_depth_offset_ms_abs_p50_p95_max=pct(offsets[v]), limit_ms=PREP['depth_offset_limit_ms'],
-                     invalid_clip_indices=[int(k) for k in np.flatnonzero(~valid[v])]) for v in VIEWS}
+                     invalid_clip_indices=[int(k) for k in np.flatnonzero(~valid[v])], frame_shift=shift[v],
+                     shifted_frame_missing_clip_indices=[int(k) for k in np.flatnonzero(gone[v])]) for v in VIEWS}
     return dict(src=src, meta=meta, n=n, rows=rows, times=times, step_start_s=clocks['step_start'][rows], right_capture_s=ts['cam_right_color_hw_ts'][rows] / 1e3 - s0,
-                camera_offset_ms=camera_offset_ms, offsets=offsets, valid=valid, diag=diag, depth=depth, seed_clock_s=float(clock[seed]),
+                camera_offset_ms=camera_offset_ms, offsets=offsets, valid=valid, shift=shift, depth_rows=depth_rows, diag=diag, depth=depth, seed_clock_s=float(clock[seed]),
                 motion_rows=[idx(lo, hi) for lo, hi in e.get('motion_intervals_s', [])],
                 release_rows=idx(*e['release_landing_s']) if e.get('release_landing_s') else None)
 
@@ -404,9 +475,30 @@ def decode(video, rows, n):
     return np.array(frames)
 
 
+def depth_frames(npz, rows):
+    """The frames `rows` of a recording's depth array (npz member data.npy), decompressed in one streaming pass that stops at the last wanted
+    frame and keeps only the wanted ones (np.load decompresses the whole recording into memory)."""
+    import zipfile
+    from numpy.lib import format as npf
+    want = set(int(r) for r in rows)
+    with zipfile.ZipFile(npz) as z, z.open('data.npy') as f:
+        version = npf.read_magic(f)
+        shape, fortran, dtype = npf.read_array_header_1_0(f) if version == (1, 0) else npf.read_array_header_2_0(f)
+        if fortran:
+            raise ValueError(f'{npz}: depth stored in Fortran order')
+        size, got = int(np.prod(shape[1:])) * dtype.itemsize, {}
+        for j in range(max(want) + 1):
+            b = f.read(size)
+            if j in want:
+                got[j] = np.frombuffer(b, dtype).reshape(shape[1:])
+    return np.stack([got[int(r)] for r in rows])
+
+
 class Sam2:
     """SAM2.1 video predictor (prepare.sam2_checkpoint / sam2_config; tiny in the stored runs): one prompt on the first image, propagated forward
-    over the given images (BF16 where the GPU supports it natively, else FP16; frames written as JPEG quality 95)."""
+    over the given images (BF16 where the GPU supports it natively, else FP16; frames written as JPEG quality 95). SAM2 holds every frame of a
+    propagation in memory (about 12 MB each), so a clip longer than prepare.sam2_chunk_frames is propagated in chunks of that many images, each
+    chunk starting on the last image of the one before and seeded with its mask (a clip within one chunk is propagated exactly as before)."""
     def __init__(self):
         import torch
         from sam2.build_sam import build_sam2_video_predictor
@@ -415,20 +507,32 @@ class Sam2:
         self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
 
     def masks(self, images, prompt):
+        chunk = PREP.get('sam2_chunk_frames') or len(images)
+        out = self.propagate(images[:chunk], prompt=prompt)
+        while len(out) < len(images):
+            start = len(out) - 1   # the next chunk starts on the last image done, seeded with its mask
+            out = np.concatenate([out, self.propagate(images[start:start + chunk], mask=out[-1])[1:]])
+        return out
+
+    def propagate(self, images, prompt=None, mask=None):
+        """Masks of the images, from a prompt (box / clicks) or a mask on the first image."""
         import cv2, gc
         torch = self.torch
-        pos, neg = prompt.get('positive') or [], prompt.get('negative') or []
-        clicks = [list(map(float, c)) for c in pos + neg]
-        points = np.array(clicks, dtype=np.float32).reshape(-1, 2) if clicks else None
-        labels = np.array([1] * len(pos) + [0] * len(neg), dtype=np.int32) if clicks else None
-        box = None if prompt.get('box') is None else np.array(prompt['box'], dtype=np.float32).reshape(4)
         out = np.zeros((len(images), 480, 640), bool)
         with tempfile.TemporaryDirectory(prefix='sia_sam2_') as folder:
             for k, im in enumerate(images):
                 cv2.imwrite(f'{folder}/{k:05d}.jpg', im, [cv2.IMWRITE_JPEG_QUALITY, 95])
             with torch.inference_mode(), torch.autocast('cuda', dtype=self.dtype):
                 state = self.sam.init_state(video_path=folder, offload_video_to_cpu=True, offload_state_to_cpu=len(images) >= PREP['sam2_offload_state_from_frames'])
-                _, _, logits = self.sam.add_new_points_or_box(state, 0, 1, points=points, labels=labels, box=box)
+                if mask is not None:
+                    _, _, logits = self.sam.add_new_mask(state, 0, 1, mask)
+                else:
+                    pos, neg = prompt.get('positive') or [], prompt.get('negative') or []
+                    clicks = [list(map(float, c)) for c in pos + neg]
+                    points = np.array(clicks, dtype=np.float32).reshape(-1, 2) if clicks else None
+                    labels = np.array([1] * len(pos) + [0] * len(neg), dtype=np.int32) if clicks else None
+                    box = None if prompt.get('box') is None else np.array(prompt['box'], dtype=np.float32).reshape(4)
+                    _, _, logits = self.sam.add_new_points_or_box(state, 0, 1, points=points, labels=labels, box=box)
                 out[0] = (logits[0, 0] > 0).cpu().numpy()
                 if len(images) > 1:
                     for idx, _, logits in self.sam.propagate_in_video(state, start_frame_idx=0):
@@ -444,25 +548,42 @@ def pack(masks):
     return np.packbits(masks.reshape(len(masks), -1), axis=1)
 
 
+MAX_TILES = 240   # check images of long clips draw every k-th row so that at most this many tiles remain
+
+
+def drawn_rows(n):
+    """Clip indices a check image draws: every row, or every k-th row of a clip longer than MAX_TILES rows."""
+    return range(0, n, -(-n // MAX_TILES))
+
+
 def mask_check(clip):
-    """The mask check image of a prepared clip (CLIP_FILES mask_check), to review the SAM2 masks by eye: one tile per row (left | right), each a 3x crop around the mask,
-    brightened for viewing only, with the mask outline in green and the outline of any hole inside it in red; labelled with the clip index, row
-    and step_start time, and per view the mask area, hole area and number of separate pieces (NO MASK in red when SAM2 lost the box)."""
+    """The mask check image of a prepared clip (CLIP_FILES mask_check), to review the SAM2 masks by eye: one tile per row (left | right; long
+    clips every k-th row, drawn_rows), each a 3x crop around the mask, brightened for viewing only, with the mask outline in green and the
+    outline of any hole inside it in red; labelled with the clip index, row and step_start time, and per view the mask area, hole area and
+    number of separate pieces (NO MASK in red when SAM2 lost the box). A clip with tray masks gets a 2x crop around the tray and the tray
+    outline in blue, with its area."""
     import cv2
     clip = Path(clip)
-    inp = np.load(clip_file(clip, 'images'))
+    inp = dict(np.load(clip_file(clip, 'images')))   # read once: each access of an npz member decompresses it again
     bits = {v: np.load(clip_file(clip, 'masks', v))['bits'] for v in VIEWS}
-    half, zoom, font, tiles = 70, 3, cv2.FONT_HERSHEY_SIMPLEX, []
-    for i, row in enumerate(inp['rows']):
-        pair = []
+    tray = {v: np.load(clip_file(clip, 'tray_masks', v))['bits'] for v in VIEWS if clip_file(clip, 'tray_masks', v).exists()}
+    (half, zoom), font, tiles = ((100, 2) if tray else (70, 3)), cv2.FONT_HERSHEY_SIMPLEX, []
+    for i in drawn_rows(len(inp['rows'])):
+        row, pair = inp['rows'][i], []
         for v in VIEWS:
             mask = np.unpackbits(bits[v][i], count=480 * 640).reshape(480, 640)
+            tmask = np.unpackbits(tray[v][i], count=480 * 640).reshape(480, 640) if v in tray else None
             im = cv2.convertScaleAbs(inp[v][i], alpha=2)   # stored images are BGR
-            ys, xs = np.nonzero(mask)
+            ys, xs = np.nonzero(tmask if tmask is not None and tmask.any() else mask)
             cx, cy = (int(xs.mean()), int(ys.mean())) if len(xs) else (320, 240)
             cx, cy = min(max(cx, half), 640 - half), min(max(cy, half), 480 - half)
             box = np.s_[cy - half:cy + half, cx - half:cx + half]
             crop = cv2.resize(im[box], None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST)
+            if tmask is not None:
+                cs, _ = cv2.findContours(cv2.resize(tmask[box], None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                cv2.drawContours(crop, cs, -1, (255, 0, 0), 1)
+                cv2.putText(crop, f'tray {int(tmask.sum())} px' if tmask.any() else 'NO TRAY MASK', (4, crop.shape[0] - 24), font, 0.45,
+                            (255, 160, 0) if tmask.any() else (0, 0, 255), 1)
             cs, hier = cv2.findContours(cv2.resize(mask[box], None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
             for c, h in zip(cs, hier[0] if cs else []):
                 cv2.drawContours(crop, [c], -1, (0, 255, 0) if h[3] < 0 else (0, 0, 255), 1)
@@ -470,8 +591,8 @@ def mask_check(clip):
             outer = [c for c, h in zip(full, hier[0] if full else []) if h[3] < 0]
             filled = np.zeros_like(mask)
             cv2.drawContours(filled, outer, -1, 1, -1)
-            text = f'{v} {int(mask.sum())} px, holes {int(filled.sum() - mask.sum())} px, pieces {len(outer)}' if len(xs) else f'{v} NO MASK'
-            cv2.putText(crop, text, (4, crop.shape[0] - 6), font, 0.45, (0, 255, 255) if len(xs) else (0, 0, 255), 1)
+            text = f'{v} {int(mask.sum())} px, holes {int(filled.sum() - mask.sum())} px, pieces {len(outer)}' if mask.any() else f'{v} NO MASK'
+            cv2.putText(crop, text, (4, crop.shape[0] - 6), font, 0.45, (0, 255, 255) if mask.any() else (0, 0, 255), 1)
             pair.append(crop)
         tile = np.hstack(pair)
         cv2.putText(tile, f'{i}: row {row}  {inp["step_start_s"][i]:.3f} s', (4, 14), font, 0.45, (0, 255, 255), 1)
@@ -480,49 +601,152 @@ def mask_check(clip):
     sheet = np.zeros((-(-len(tiles) // per) * h, per * w, 3), np.uint8)
     for k, t in enumerate(tiles):
         sheet[(k // per) * h:(k // per + 1) * h, (k % per) * w:(k % per + 1) * w] = t
-    cv2.imwrite(str(clip_file(clip, 'mask_check', make=True)), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return clip_file(clip, 'mask_check')
+    return write_image(clip_file(clip, 'mask_check', make=True), sheet)
 
 
-def prepare(set_name, only=None, check_masks=False):
+DEPTH_CHECK_MM = (-10, 50)   # colour scale of depth_check: height above the clip's own table plane (mm), TURBO colour map, clipped at both ends
+
+
+def depth_check(clip):
+    """The depth check image of a prepared clip (CLIP_FILES depth_check), to see the depth under the SAM2 mask, e.g. the smear on a moving box:
+    one tile per row (long clips every k-th row, drawn_rows; layout and labels as mask_check), per camera the colour crop next to the depth of
+    the same region, shown as height above the clip's own table plane (poses.table_plane: raw depth, so the raw-depth offset cancels) on the
+    fixed scale DEPTH_CHECK_MM (TURBO: -10 mm
+    dark blue, table 0 mm blue, 25 mm box top yellow-green, 50 mm and above dark red; no depth magenta), with the mask outline green on the
+    colour crop and white on the depth crop, and labelled with the share of the mask pixels with depth that lie at table depth (less than
+    poses.table_filter.margin_mm above the plane) and the share without depth. A legend of the scale is drawn above the tiles."""
+    import cv2
+    from poses import plane_heights, table_plane
+    clip = Path(clip)
+    meta, inp, dz = json.loads(clip_file(clip, 'record').read_text()), dict(np.load(clip_file(clip, 'images'))), np.load(clip_file(clip, 'depth'))
+    lo, hi = DEPTH_CHECK_MM
+    margin = CFG['poses']['table_filter']['margin_mm']
+    colour = lambda h_mm: cv2.applyColorMap(np.uint8(np.clip((h_mm - lo) / (hi - lo), 0, 1) * 255), cv2.COLORMAP_TURBO)
+    half, zoom, font, tiles, cam = 70, 3, cv2.FONT_HERSHEY_SIMPLEX, [], {}
+    for v in VIEWS:
+        masks = np.unpackbits(np.load(clip_file(clip, 'masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640)
+        depth = dz[v].astype(np.float32) * float(dz['scale_m_per_unit'])
+        K, W = np.array(meta['cameras'][v]['K'], float), np.array(meta['cameras'][v]['W'], float)
+        cam[v] = masks, depth, K, W, table_plane(masks, depth, K, W)
+    gv, gu = np.mgrid[0:2 * half, 0:2 * half]
+    for i in drawn_rows(len(inp['rows'])):
+        row, parts = inp['rows'][i], []
+        for v in VIEWS:
+            masks, depth, K, W, plane = cam[v]
+            mask = masks[i]
+            ys, xs = np.nonzero(mask)
+            cx, cy = (int(xs.mean()), int(ys.mean())) if len(xs) else (320, 240)
+            cx, cy = min(max(cx, half), 640 - half), min(max(cy, half), 480 - half)
+            box = np.s_[cy - half:cy + half, cx - half:cx + half]
+            crop = cv2.resize(cv2.convertScaleAbs(inp[v][i][box], alpha=2), None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST)
+            if 'normal' in plane:
+                h = plane_heights(depth[i], K, W, plane, (gv + cy - half).ravel(), (gu + cx - half).ravel()).reshape(2 * half, 2 * half) * 1000
+                img = colour(np.nan_to_num(h, nan=lo))
+                img[np.isnan(h)] = (255, 0, 255)
+                hm = plane_heights(depth[i], K, W, plane, ys, xs)
+                text = (f'table depth {100 * np.mean(hm[np.isfinite(hm)] < margin / 1000):.0f}%, no depth {100 * np.mean(np.isnan(hm)):.0f}%'
+                        if np.isfinite(hm).any() else 'no depth under the mask' if len(xs) else 'NO MASK')
+            else:
+                img, text = np.full((2 * half, 2 * half, 3), 80, np.uint8), 'no table plane'
+            img = cv2.resize(img, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST)
+            cs, _ = cv2.findContours(cv2.resize(mask[box], None, fx=zoom, fy=zoom, interpolation=cv2.INTER_NEAREST), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            cv2.drawContours(crop, cs, -1, (0, 255, 0), 1)
+            cv2.drawContours(img, cs, -1, (255, 255, 255), 1)
+            cv2.putText(crop, f'{v} {int(mask.sum())} px' if len(xs) else f'{v} NO MASK', (4, crop.shape[0] - 6), font, 0.45, (0, 255, 255), 1)
+            cv2.putText(img, text, (4, img.shape[0] - 6), font, 0.45, (255, 255, 255), 1)
+            parts += [crop, img]
+        tile = np.hstack(parts)
+        cv2.putText(tile, f'{i}: row {row}  {inp["step_start_s"][i]:.3f} s', (4, 14), font, 0.45, (0, 255, 255), 1)
+        tiles.append(tile)
+    per, (h, w) = 2, tiles[0].shape[:2]
+    legend = np.zeros((64, per * w, 3), np.uint8)
+    legend[34:54, 10:610] = colour(np.tile(np.linspace(lo, hi, 600), (20, 1)))
+    for mm in (lo, 0, margin, 25, hi):
+        x = int(10 + (mm - lo) / (hi - lo) * 599)
+        cv2.line(legend, (x, 30), (x, 56), (255, 255, 255), 1)
+        cv2.putText(legend, f'{mm:g}', (x - 8, 26), font, 0.45, (255, 255, 255), 1)
+    legend[34:54, 640:680] = (255, 0, 255)
+    cv2.putText(legend, f"no depth; colour = height above the clip's own table plane (raw depth), mm, clipped at {lo:g} and {hi:g}; "
+                        f"table depth = under {margin:g} mm; mask outline green (colour) / white (depth)", (690, 49), font, 0.5, (255, 255, 255), 1)
+    sheet = np.zeros((-(-len(tiles) // per) * h, per * w, 3), np.uint8)
+    for k, t in enumerate(tiles):
+        sheet[(k // per) * h:(k // per + 1) * h, (k % per) * w:(k % per + 1) * w] = t
+    return write_image(clip_file(clip, 'depth_check', make=True), np.vstack([legend, sheet]))
+
+
+def prepare(set_name, only=None, check_masks=False, check_depth=False):
     """Prepare every selection entry of a clip set (or only the named clips) into <set folder>/<clip>/ (layout: common.CLIP_FILES): the images
     (rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right BGR images), the depth (raw uint16 aligned depth of the same rows,
-    scale ASSUMED 0.001 m/unit, frames over the RGB-depth offset limit zeroed and flagged) and the SAM2 masks (packed) in prepare/, and the record
-    input.json at the top, written last; with check_masks also the mask check image (see mask_check; drawn for clips prepared earlier too). A clip
-    whose record exists is kept as it is."""
+    or prepare.depth_frame_shift frames later, see plan_clip; scale ASSUMED 0.001 m/unit, frames over the RGB-depth offset limit zeroed and flagged) and the SAM2 masks (packed) in prepare/, and the record
+    input.json at the top, written last; with check_masks / check_depth also the mask / depth check image (see mask_check, depth_check; drawn
+    for clips prepared earlier too). A clip whose record exists is kept as it is when its entry still matches the record (entry_changes) and
+    it was prepared with the current prepare.depth_frame_shift (a record without one had none); otherwise prepare stops before writing
+    anything and says what differs. The clips of one recording are prepared one after the other, its videos decoded and its depth streamed
+    once for all of them (depth_frames)."""
     cs = clip_set(set_name)
     sel_path = path(cs['selection'])
     raw = sel_path.read_bytes()
     sel = json.loads(raw)
     records = [r for f in cs.get('capture_settings', []) if path(f).exists() for r in json.loads(path(f).read_text())['recordings']]
-    entries = [e for e in sel['runs'] if 'source' in e and (not only or e['clip'] in only)]
+    entries = [e for e in sel['runs'] if not only or e['clip'] in only]
     plans = {e['clip']: (e, check_entry(e, records), plan_clip(e, sel['time_base'])) for e in entries}   # every check before any write
+    changed, shift = {}, depth_frame_shift()   # a kept clip keeps the rows, masks, labels and depth it was prepared with: no silent reuse
+    for clip, (e, _, _) in plans.items():
+        f = clip_file(path(cs['folder']) / clip, 'record')
+        if f.exists():
+            r = json.loads(f.read_text())
+            k = entry_changes(r, e) + (['depth_frame_shift (config prepare.depth_frame_shift)'] if r.get('depth_frame_shift', {v: 0 for v in VIEWS}) != shift else [])
+            if k:
+                changed[clip] = (k, f.parent)
+    if changed:
+        raise SystemExit('selection entries or the depth frame shift changed after their clips were prepared (prepare would keep the old clips):\n' + '\n'.join(
+            f'  {c}: {", ".join(k)} differ from {rel(d / CLIP_FILES["record"])}; move {rel(d)} away and prepare it again, or restore the entry (or the config)'
+            for c, (k, d) in changed.items()))
+    todo = [c for c in plans if not clip_file(path(cs['folder']) / c, 'record').exists()]
+    rows_of, cache = {}, {}   # per recording the rows its clips still to prepare need (colour; depth per camera): read once for all of them
+    for c in todo:
+        need = rows_of.setdefault(plans[c][2]['src'], {k: set() for k in ('color',) + VIEWS})
+        need['color'].update(int(r) for r in plans[c][2]['rows'])
+        for v in VIEWS:
+            need[v].update(int(r) for r in plans[c][2]['depth_rows'][v])
+
+    def read(p):
+        src = p['src']
+        if src not in cache:
+            cache.clear()
+            need = {k: sorted(x) for k, x in rows_of[src].items()}
+            print(f'reading {rel(src)}: {len(need["color"])} rows of both videos and depth streams, once for its {sum(plans[c][2]["src"] == src for c in todo)} clips ...', flush=True)
+            cache[src] = {(v, k): dict(zip(rr, a)) for v in VIEWS for k, rr, a in (('color', need['color'], decode(src / f'{v}_color.mp4', need['color'], p['n'])),
+                                                                                   ('depth', need[v], depth_frames(src / f'{v}_depth.npz', need[v])))}
+        return [{v: np.array([cache[src][(v, k)][int(r)] for r in (p['rows'] if k == 'color' else p['depth_rows'][v])]) for v in VIEWS} for k in ('color', 'depth')]
     sam = None
-    for clip, (e, rec, p) in plans.items():
+    for clip in sorted(plans, key=lambda c: (str(plans[c][2]['src']), list(plans).index(c))):   # the clips of one recording one after the other
+        e, rec, p = plans[clip]
         out = path(cs['folder']) / clip
         if clip_file(out, 'record').exists():
             print('KEEP', clip, '(already prepared)', flush=True)
             if check_masks:
                 print(f'masks drawn in {rel(mask_check(out))}', flush=True)
+            if check_depth:
+                print(f'depth drawn in {rel(depth_check(out))}', flush=True)
             continue
-        images = {v: decode(p['src'] / f'{v}_color.mp4', p['rows'], p['n']) for v in VIEWS}
+        images, depth = read(p)
         np.savez_compressed(clip_file(out, 'images', make=True), rows=p['rows'], times=p['times'], camera_offset_ms=p['camera_offset_ms'], step_start_s=p['step_start_s'],
                             right_capture_s=p['right_capture_s'], **images)
         sam = sam or Sam2()
         for v in VIEWS:
-            st = time.perf_counter()
-            masks = sam.masks(images[v], e['prompts'][v])
-            np.savez_compressed(clip_file(out, 'masks', v), bits=pack(masks), rows=p['rows'], times=p['times'], runtime_s=time.perf_counter() - st,
-                                prompt=np.array(json.dumps(e['prompts'][v])))
-        depth = {}
+            box_prompt, tray_prompt = {k: x for k, x in e['prompts'][v].items() if k != 'tray'}, e['prompts'][v].get('tray')
+            for key, prompt in [('masks', box_prompt)] + ([('tray_masks', tray_prompt)] if tray_prompt else []):
+                st = time.perf_counter()
+                masks = sam.masks(images[v], prompt)
+                np.savez_compressed(clip_file(out, key, v), bits=pack(masks), rows=p['rows'], times=p['times'], runtime_s=time.perf_counter() - st,
+                                    prompt=np.array(json.dumps(prompt)))
         for v in VIEWS:
-            print(f'reading {v} depth (the whole recording is decompressed; no progress shown, about half a minute) ...', flush=True)
-            with np.load(p['src'] / f'{v}_depth.npz') as z:
-                depth[v] = z['data'][p['rows']].copy()
             depth[v][~p['valid'][v]] = 0
         np.savez_compressed(clip_file(out, 'depth'), rows=p['rows'], times=p['times'], scale_m_per_unit=PREP['depth_scale_m_per_unit'],
                             offset_limit_ms=PREP['depth_offset_limit_ms'], **depth,
-                            **{f'{v}_{k}': a for v in VIEWS for k, a in (('rgb_depth_offset_ms', p['offsets'][v]), ('depth_valid', p['valid'][v]))})
+                            **{f'{v}_{k}': a for v in VIEWS for k, a in (('rgb_depth_offset_ms', p['offsets'][v]), ('depth_valid', p['valid'][v]),
+                                                                          ('depth_rows', p['depth_rows'][v]))})
         exposure, gain = e['settings']['exposure'], e['settings']['gain']
         mesh = path(CFG['assets']['mesh'])
         meta = dict(source=e['source'], clip=clip, exposure_setting=exposure, gain=gain, exposure_unit_us=100, exposure_time_ms=None if exposure is None else exposure * 0.1,
@@ -537,10 +761,12 @@ def prepare(set_name, only=None, check_masks=False):
                     capture_record=None if rec is None else {k: rec.get(k) for k in ('collection', 'run', 'exposure_setting', 'gain', 'how_known', 'settings_source')},
                     timestamp_diagnostics=p['diag'], depth=dict(p['depth'], scale_m_per_unit=PREP['depth_scale_m_per_unit'],
                                                                 scale_source='ASSUMPTION: 0.001 m per raw unit (earlier live SDK readback); not saved with the recordings'),
-                    prepared_by='scripts/clips.py prepare')
+                    depth_frame_shift=p['shift'], prepared_by='scripts/clips.py prepare')
         if e.get('calibration_from'):
             meta['calibration_note'] = f'calibration borrowed from {e["calibration_from"]}, not recorded with this run'
         write_json(clip_file(out, 'record'), meta)
         if check_masks:
             print(f'masks drawn in {rel(mask_check(out))}', flush=True)
+        if check_depth:
+            print(f'depth drawn in {rel(depth_check(out))}', flush=True)
         print(f'PREPARED {clip}: {len(p["rows"])} rows {p["times"][0]:.3f}-{p["times"][-1]:.3f} s, seed row {int(p["rows"][0])}', flush=True)
