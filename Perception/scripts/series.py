@@ -548,6 +548,9 @@ def robot_check(shifts=None):
     if not clip_file(o, 'poses', 'left').exists():
         return dict(status='not evaluated: no FoundationPose output for the robot clip')
     meta = json.loads(clip_file(o, 'record').read_text())
+    cal = (meta.get('calibration_id') or '')[:8]
+    if shifts and any((cal, v) not in shifts for v in VIEWS):   # the analysed sets gave no depth shift for the robot clip's calibration (other day)
+        return dict(status=f'not evaluated with the correction: the analysed sets have no depth shift for the robot clip\'s calibration {cal}')
     z = np.load(clip_file(o, 'images'))
     tL, tR = z['times'], z['right_capture_s']
     W = {v: np.array(meta['cameras'][v]['W']) for v in VIEWS}
