@@ -131,17 +131,21 @@ def lowest_vertex_z(position,quaternion,dims,shape=None):
     corners=np.array([[sx*h[0],sy*h[1],sz*h[2]] for sx in (-1,1) for sy in (-1,1) for sz in (-1,1)])
     return float((corners@R.T+position)[:,2].min())
 
-def rollout(cfg,friction,state,duration):
-    """Native SIMPLE stepping with zero applied wrench. Returns (times, q[N,7]) at the fixed step."""
+def rollout(cfg,friction,state,duration,velocities=False):
+    """Native SIMPLE stepping with zero applied wrench. Returns (times, q[N,7]) at the fixed step; with velocities=True also v[N,6], the world-frame
+    linear and angular velocity at every step (the free-flyer velocities live in the body frame and are rotated out)."""
     import pinocchio as pin
     model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,cfg["gravity_m_s2"],shape=cfg["box"].get("shape"))
     dt=float(cfg["dt"]);steps=int(np.ceil(duration/dt))+1
     q=np.r_[state["position"],state["quaternion"]];R=pin.Quaternion(q[3:7]).toRotationMatrix()
     v=np.r_[R.T@state["linear_velocity"],R.T@state["angular_velocity"]]   # free-flyer velocities live in the body frame
-    qs=np.empty((steps+1,7));qs[0]=q;tau=np.zeros(model.nv)
+    qs=np.empty((steps+1,7));qs[0]=q;tau=np.zeros(model.nv);vs=np.empty((steps+1,6));vs[0]=v
     for k in range(steps):
-        sim.step(q,v,tau,dt);q,v=sim.qnew.copy(),sim.vnew.copy();qs[k+1]=q
-    return np.arange(steps+1)*dt,qs
+        sim.step(q,v,tau,dt);q,v=sim.qnew.copy(),sim.vnew.copy();qs[k+1]=q;vs[k+1]=v
+    times=np.arange(steps+1)*dt
+    if not velocities:return times,qs
+    Rw=Rotation.from_quat(qs[:,3:7]).as_matrix()
+    return times,qs,np.c_[np.einsum("nij,nj->ni",Rw,vs[:,:3]),np.einsum("nij,nj->ni",Rw,vs[:,3:])]
 
 def predict(cfg,throw,friction,state):
     """World-frame simulated trajectory (times, q[N,7]) for one throw from a world initial state: static table = fixed plane with the model

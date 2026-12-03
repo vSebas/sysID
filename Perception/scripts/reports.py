@@ -326,6 +326,81 @@ def friction_numbers(fdir, adir=None):
                 exposure=exposure, predictions=pred, trays=trays, tray_staged=staged, tray_fits=tray_fits, depth_correction=dc)
 
 
+def prediction_series(fdir):
+    """Per-throw time series of the predictions (friction --steps predict): one figure per throw and camera in <fdir>/fits/series/
+    <throw>_<fit>_<variant>.png from fits/predictions_<fit>_<variant>.npz. Top row: x, y (table frame, mm), heading of the long axis and tilt
+    from flat (deg) over time, observed (dots) against the stop prediction (started at the first slide frame; line) and the mid-slide run
+    (started at the split frame, dashed line, the split marked). Bottom row: the position error and the rotation error of each run over time,
+    and the speed (observed: differences of the positions; simulated: the simulator's velocity). Returns the files written."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from scipy.spatial.transform import Rotation
+    fdir = Path(fdir)
+    pred = json.loads((fdir / 'fits' / 'predictions.json').read_text()) if (fdir / 'fits' / 'predictions.json').exists() else {}
+    files = []
+    heading = lambda q: np.degrees(np.unwrap(np.arctan2(Rotation.from_quat(q).as_matrix()[:, 1, 0], Rotation.from_quat(q).as_matrix()[:, 0, 0])))
+    tilt = lambda q: np.degrees(np.arccos(np.clip(np.abs(Rotation.from_quat(q).as_matrix()[:, 2, :]).max(1), 0, 1)))
+    for key, r in pred.items():
+        if not isinstance(r, dict) or 'stop_prediction' not in r:
+            continue
+        fit, variant = key.split('|')
+        f = fdir / 'fits' / f'predictions_{fit}_{variant}.npz'
+        if not f.exists():
+            continue
+        z = np.load(f)
+        (fdir / 'fits' / 'series').mkdir(parents=True, exist_ok=True)
+        for clip, st in r['stop_prediction']['throws'].items():
+            g = lambda kind, k: z[f'{kind}/{clip}/{k}'] if f'{kind}/{clip}/{k}' in z.files else None
+            t, P, Q = g('stop', 'times_obs'), g('stop', 'p_obs') * 1000, g('stop', 'q_obs')
+            fig, ax = plt.subplots(2, 4, figsize=(18, 7.2))
+            ax = ax.ravel()
+            obs = [P[:, 0], P[:, 1], heading(Q) - heading(Q)[0], tilt(Q)]
+            for i, (y, lab) in enumerate(zip(obs, ('x (mm)', 'y (mm)', 'heading of the long axis, from the start (deg)', 'tilt from flat (deg)'))):
+                ax[i].plot(t, y, 'ko', ms=4, label='observed')
+                ax[i].set_title(lab, fontsize=10)
+            ax[4].set_title('position error (mm)', fontsize=10)
+            ax[5].set_title('rotation error (deg)', fontsize=10)
+            ax[6].set_title('speed (m/s)', fontsize=10)
+            ax[7].axis('off')
+            ax[6].plot(0.5 * (t[1:] + t[:-1]), np.linalg.norm(np.diff(P[:, :2], axis=0), axis=1) / np.diff(t) / 1000, 'ko', ms=4, label='observed (differences)')
+            pc = lambda x: f'{x:+.1f} %' if x is not None else 'no % (under 20 mm)'
+            lines = [f"stop prediction: friction {st['mu_others']:.3f} (other throws), {st['start_frames']} start frames, stop {st['stop_along_mm']:+.1f} mm = "
+                     f"{pc(st['travel_error_pct'])} of {st['travel_obs_mm']:.0f} mm, path rms {st['rms_position_mm']:.1f} mm"]
+            md = r['mid_slide']['throws'].get(clip, {})
+            for kind, col, ls, t0 in (('stop', '#d95f02', '-', 0.0), ('mid', '#1f77b4', '--', float(t[int(md['split_frame'])]) if 'split_frame' in md else None)):
+                ts = g(kind, 't_sim')
+                if ts is None:
+                    continue
+                ts, ps, qs = ts + t0, g(kind, 'p_sim') * 1000, g(kind, 'q_sim')
+                lab = 'stop prediction (from the first frame)' if kind == 'stop' else f"mid-slide run (from frame {md['split_frame']}, frames up to it only)"
+                for i, y in enumerate((ps[:, 0], ps[:, 1], heading(qs) - heading(Q)[0], tilt(qs))):
+                    ax[i].plot(ts, y, ls, color=col, lw=1.8, label=lab if i == 0 else None)
+                to = g(kind, 'times_obs') + t0
+                ax[4].plot(to, g(kind, 'err_m') * 1000, 'o' + ls, color=col, ms=4, lw=1.2, label=lab)
+                ax[5].plot(to, g(kind, 'rot_err_deg'), 'o' + ls, color=col, ms=4, lw=1.2)
+                ax[6].plot(ts, np.linalg.norm(g(kind, 'v_sim')[:, :2], axis=1), ls, color=col, lw=1.8)
+                if kind == 'mid':
+                    for a in ax[:7]:
+                        a.axvline(t0, color='0.4', ls=':', lw=1)
+                    lines.append(f"mid-slide run: split at frame {md['split_frame']} of {md['moving_frames']} moving ({1000 * md['t_split_s']:.0f} ms), stop {md['stop_along_mm']:+.1f} mm = "
+                                 f"{pc(md['travel_error_pct'])} of the remaining {md['travel_obs_mm']:.0f} mm, path rms after the split {md['rms_position_mm']:.1f} mm")
+            for a in ax[:7]:
+                a.grid(alpha=0.3)
+                a.set_xlabel('s since the first slide frame', fontsize=9)
+                a.tick_params(labelsize=8)
+                a.set_xlim(-0.02, float(t[-1]) + 0.15)
+            ax[0].legend(fontsize=8)
+            ax[4].legend(fontsize=8)
+            fig.suptitle(f'{clip}, {variant} ({fit}): observed against predicted\n' + '\n'.join(lines), fontsize=9)
+            fig.tight_layout(rect=(0, 0, 1, 0.92))
+            out = fdir / 'fits' / 'series' / f'{clip}_{fit}_{variant}.png'
+            fig.savefig(out, dpi=80)
+            plt.close(fig)
+            files.append(out)
+    return files
+
+
 def friction_report(fdir, out, adir=None):
     """friction_report.{html,json} in `out` from the friction folder `fdir` and the analysis summary in `adir` (default paths.analysis)."""
     import matplotlib
@@ -335,7 +410,7 @@ def friction_report(fdir, out, adir=None):
     N = friction_numbers(fdir, adir)
     write_json(out / 'friction_report.json', N)
     th = {t['clip']: t for t in N['throws']}
-    fp, F1, pr = N['plan']['first_pass'], N['fits'].get('first_pass', {}), N['predictions'].get('corr_left') or {}
+    fp, F1, pr = N['plan']['first_pass'], N['fits'].get('first_pass', {}), N['predictions'].get('first_pass|corr_left') or N['predictions'].get('corr_left') or {}
     e, c, ag = F1.get('eki'), F1.get('cem'), N['decel_first_pass']
     S = ['<h1>Friction of the butter box</h1>', f'<p class="small">Friction folder {rel(fdir)}; SIMPLE through scripts/video_sysid.py; box mass {FR["mass_kg"]} kg '
          '(it cancels for Coulomb sliding). <span class="m">Green = measured</span>, <span class="r">grey italics = reasoning</span>. Nothing is adopted into a configuration.</p>',
@@ -377,7 +452,7 @@ def friction_report(fdir, out, adir=None):
         S.append('<h2>Held-out throws</h2>' + table([dict(clip=k, friction=f"{o.upper()} {pr['frictions'][o]:.3f}", **m[o]) for k, m in pr['holdout'].items() for o in ('eki', 'cem')],
                                                     ['clip', 'friction', 'rms_position_mm', 'max_position_mm', 'rms_rotation_deg', 'stop_position_error_mm', 'stop_time_error_s',
                                                      'travel_obs_mm', 'travel_sim_mm']))
-        z = np.load(fdir / 'fits' / 'predictions_corr_left.npz')
+        z = np.load(next(f for f in (fdir / 'fits' / 'predictions_first_pass_corr_left.npz', fdir / 'fits' / 'predictions_corr_left.npz') if f.exists()))
         for clip in pr['holdout']:
             sims = {(f'{o.upper()} forecast', ls): (z[f'holdout/{clip}/{o}/t_sim'], z[f'holdout/{clip}/{o}/p_sim']) for o, ls in (('eki', '-'), ('cem', '--'))}
             S.append(f'<p><img src="data:image/png;base64,{throw_figure(z[f"holdout/{clip}/eki/times_obs"], z[f"holdout/{clip}/eki/p_obs"], sims, f"HELD OUT {clip}")}"></p>')
@@ -386,6 +461,22 @@ def friction_report(fdir, out, adir=None):
             se_ = [m['eki']['stop_position_error_mm'] for m in tm.values()]
             S.append(f'<p class="m">The same forecast on the training throws misses the stop by {min(se_):.0f}-{max(se_):.0f} mm (median {np.median(se_):.1f}); from their fitted '
                      f'start states by at most {max(m["eki"]["stop_position_error_mm"] for m in pr["train"].values()):.1f} mm.</p>')
+    # stop prediction and mid-slide test (friction --steps predict), per fit and camera
+    preds = [(k, v) for k, v in N['predictions'].items() if isinstance(v, dict) and 'stop_prediction' in v]
+    if preds:
+        S.append('<h2>Stop prediction and mid-slide test (each throw with the other throws\' friction)</h2>')
+        S.append(table([dict(fit=k, **{f'stop {a}': b for a, b in (v['stop_prediction']['summary'] or {}).items()}, **{f'mid {a}': b for a, b in (v['mid_slide']['summary'] or {}).items()})
+                        for k, v in preds], ['fit', 'stop n', 'stop median_pct', 'stop mean_abs_pct', 'stop p5_pct', 'stop p95_pct', 'stop start_frames', 'mid n', 'mid median_pct',
+                                              'mid mean_abs_pct', 'mid path_rms_median_mm']))
+        S.append('<p class="r">Stop prediction: start at the first slide frame, speed from the first start_frames frames with the other throws\' friction, one simulation to '
+                 'the stop; the error is the simulated stop minus the observed rest along the slide, in % of the slide distance (+ = too far). Mid-slide test: the same '
+                 'from the frame nearest to half the slide distance, using the frames up to it only, in % of the remaining distance. Per-throw figures: fits/series/.</p>')
+        for k, v in preds:
+            rows_ = [dict(clip=c, **{x: s.get(x) for x in ('mu_others', 'travel_obs_mm', 'stop_along_mm', 'travel_error_pct', 'rms_position_mm')},
+                          **{f'mid {x}': v['mid_slide']['throws'].get(c, {}).get(x) for x in ('split_frame', 'moving_frames', 'travel_obs_mm', 'stop_along_mm', 'travel_error_pct', 'rms_position_mm')})
+                     for c, s in v['stop_prediction']['throws'].items()]
+            S.append(f'<p class="small">{k}; not evaluated: {v.get("not_evaluated") or "none"}</p>' + table(rows_, ['clip', 'mu_others', 'travel_obs_mm', 'stop_along_mm', 'travel_error_pct', 'rms_position_mm',
+                                                                                                                        'mid split_frame', 'mid moving_frames', 'mid travel_obs_mm', 'mid stop_along_mm', 'mid travel_error_pct', 'mid rms_position_mm']))
     # excluded and usable throws
     S.append('<h2>Throws</h2>' + table([dict(clip=k, source=t['source'], why='; '.join(t['excluded_because'])) for k, t in th.items() if not t['usable']], ['clip', 'source', 'why']))
     S.append(table([t for t in th.values() if t['usable']], ['clip', 'source', 'setting', 'slide_length_mm', 'slide_duration_s', 'slide_plausible', 'window_accepted', 'speed0_m_s',

@@ -1,15 +1,15 @@
 """Perception pipeline, one command per stage (run from Perception/ with the host .venv; settings in configs/pipeline.yaml):
 
-  .venv/bin/python -P scripts/pipeline.py overview data/collection226/run1 [--out DIR] [--gaps] [--gap-ms MS]   # timing summary, review video, contact sheet
-  .venv/bin/python -P scripts/pipeline.py overview data/collection226/run1 --seed T [--out DIR]   # only the gridded frames at time T, to read the box prompt from
-  .venv/bin/python -P scripts/pipeline.py overview data/collection226/run1 --window T0 T1 [--period P] [--out DIR]   # only an extra contact sheet of T0-T1
-  .venv/bin/python -P scripts/pipeline.py overview data/collection226/run1 --propose [--window T0 T1] [--out DIR]   # proposed selection of a hand-throw recording (SAM2, GPU lock)
+  .venv/bin/python -P scripts/pipeline.py overview data/collection232/run16 [--out DIR] [--gaps] [--gap-ms MS]   # timing summary, review video, contact sheet
+  .venv/bin/python -P scripts/pipeline.py overview data/collection232/run16 --seed T [--out DIR]   # only the gridded frames at time T, to read the box prompt from
+  .venv/bin/python -P scripts/pipeline.py overview data/collection232/run16 --window T0 T1 [--period P] [--out DIR]   # only an extra contact sheet of T0-T1
+  .venv/bin/python -P scripts/pipeline.py overview data/collection232/run16 --propose [--window T0 T1] [--out DIR]   # proposed selection of a hand-throw recording (SAM2, GPU lock)
   .venv/bin/python -P scripts/pipeline.py prepare --set NAME [--clips a,b] [--mask-check] [--depth-check]   # rows, images, depth, SAM2 masks (GPU)
-  .venv/bin/python -P scripts/pipeline.py lag --sets NAME [--out DIR]                       # optional: depth lag per run and camera (prints depth_lag.values)
-  .venv/bin/python -P scripts/pipeline.py correct --set NAME [--clips a,b]                  # optional (depth_lag on): prepare/depth_lag.npz next to depth.npz
+  .venv/bin/python -P scripts/pipeline.py lag --sets NAME [--out DIR]                       # the depth-colour gap per run and camera (prints depth_lag.values)
+  .venv/bin/python -P scripts/pipeline.py correct --set NAME [--clips a,b]                  # gap-corrected depth prepare/depth_lag.npz + check images
   .venv/bin/python -P scripts/pipeline.py poses --set NAME [--clips a,b] [--pose-check]     # FoundationPose register, every row, both cameras (GPU container)
   .venv/bin/python -P scripts/pipeline.py analyse [--out DIR] [--sets a,b] [--plot]   # plausibility, velocities, symmetry, depth correction
-  .venv/bin/python -P scripts/pipeline.py friction [--out DIR] [--steps plan,fit,forecast] [--fits NAME,...]   # add trays to the steps for tray clips
+  .venv/bin/python -P scripts/pipeline.py friction [--out DIR] [--sets a,b] [--steps plan,fit,predict] [--fits NAME,...]   # fits, stop prediction, mid-slide test; add trays for tray clips
   .venv/bin/python -P scripts/pipeline.py report pose [--out DIR] [--sets a,b]
   .venv/bin/python -P scripts/pipeline.py report friction [--friction DIR] [--analysis DIR] [--out DIR]
   .venv/bin/python -P scripts/pipeline.py report tray [--friction DIR] [--reference DIR] [--out DIR]   # tray clips: tray poses, slip onsets, free slides
@@ -18,14 +18,16 @@ Results layout (configs/pipeline.yaml paths): results/inputs (selections, captur
 results/friction, results/pose_report. --out defaults to those folders (overview: results/overview), so a run without --out REPLACES the stored
 outputs there.
 
-A clip set (configs/pipeline.yaml clip_sets) = a reviewed selection JSON + capture-settings records + the folder of its clip folders. A clip
-folder (layout: common.CLIP_FILES) holds the record input.json and one subfolder per stage: prepare/ (images, depth, SAM2 masks), poses/
-(FoundationPose per camera), analysis/ (symmetry-resolved and depth-corrected series). `analyse` writes analysis/ and DIR/depth_correction.json
-(DIR = paths.analysis); `friction` needs the series, report friction also reads depth_correction.json. Reports only read.
+A clip set (configs/pipeline.yaml clip_sets) = a reviewed selection JSON + capture-settings records + the folder of its clip folders (+ the
+object it films, default the butter box). A clip folder (layout: common.CLIP_FILES) holds the record input.json and one subfolder per stage:
+prepare/ (images, depth, SAM2 masks, the gap-corrected depth and the check images), poses/ (FoundationPose per camera), analysis/
+(symmetry-resolved and depth-corrected series). `analyse` writes analysis/ and DIR/depth_correction.json (DIR = paths.analysis); `friction`
+needs the series, report friction also reads depth_correction.json. Reports only read.
 
-Optional depth lag correction (config depth_lag, default off; scripts/depth_lag.py): `lag` measures it, `correct` writes the corrected depth
-next to the recorded one, and with depth_lag.enabled the poses stage registers on it into poses/<view>_lag.npz (rows whose depth did not change
-keep their as-recorded pose) and analyse / friction read those poses; every output records which depth and poses it used.
+The depth-colour gap correction (config depth_lag, on by default; scripts/depth_lag.py): `lag` measures the gap per recording, `correct` writes
+the corrected depth next to the recorded one (every hand throw needs measured values or the explicit opt-out in depth_lag.values), `poses`
+registers on it into poses/<view>_lag.npz (rows whose depth did not change keep their as-recorded pose) and analyse / friction read those poses;
+every output records which depth and poses it used.
 
 Every stage except report ends with a block of check lines (OK / WARNING, measured value, expectation, what to open; thresholds in the checks
 section of the config). A WARNING never stops a stage and never changes a result.
@@ -33,7 +35,7 @@ section of the config). A WARNING never stops a stage and never changes a result
 import argparse, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # the pipeline modules, also under python -P
-from common import CFG, CLIP_FILES, clip_file, path, print_checks, rel, write_json
+from common import CFG, CLIP_FILES, clip_file, object_of, path, print_checks, rel, write_json
 
 
 def records_for(sets, clips=None):
@@ -72,14 +74,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('stage', choices=['overview', 'prepare', 'lag', 'correct', 'poses', 'analyse', 'friction', 'report'])
     ap.add_argument('what', nargs='?', help='overview: recording folder; report: pose | friction | tray')
-    ap.add_argument('--set', help='prepare/poses: clip set name')
-    ap.add_argument('--sets', help='analyse/lag/report pose: comma list of clip sets (default: all throw and tray sets)')
+    ap.add_argument('--set', help='prepare/correct/poses: clip set name')
+    ap.add_argument('--sets', help='analyse/lag/friction/report pose: comma list of clip sets (default: all throw and tray sets)')
     ap.add_argument('--clips', help='prepare/correct/poses: only these clips')
     ap.add_argument('--out', type=Path)
     ap.add_argument('--friction', type=Path, help='report friction: the friction folder')
     ap.add_argument('--analysis', type=Path, help='report friction: the folder holding depth_correction.json (default paths.analysis)')
     ap.add_argument('--reference', type=Path, help='report tray: a stored friction folder (read only) whose tray and table fits are quoted for comparison')
-    ap.add_argument('--steps', default='plan,fit,forecast', help='friction: plan, trays (tray clips; not by default), fit, forecast')
+    ap.add_argument('--steps', default='plan,fit,predict', help='friction: plan, trays (tray clips; not by default), fit, predict (stop prediction, mid-slide test, held-out throws, per-throw figures)')
     ap.add_argument('--fits', help='friction fit step: config names, a subset of the fits plan.json lists and the tray fits the current staged.json staged (the default: all of them; others are refused)')
     ap.add_argument('--mask-check', action='store_true', help=f'prepare: also draw the SAM2 masks over the frames ({CLIP_FILES["mask_check"]} in each clip folder)')
     ap.add_argument('--depth-check', action='store_true', help=f'prepare: also draw the depth under the masks as height above the table ({CLIP_FILES["depth_check"]})')
@@ -100,6 +102,8 @@ def main():
         a.friction = path(P['friction'])
     if a.analysis is None and a.stage == 'report':
         a.analysis = path(P['analysis'])
+    if a.stage in ('prepare', 'correct', 'poses') and not a.set:
+        raise SystemExit(f'{a.stage}: name the clip set (--set NAME); clip sets in the config: {", ".join(CFG["clip_sets"])}')
     if a.stage == 'overview' and a.propose:
         import propose
         print_checks('overview --propose', propose.propose_checks(propose.propose(path(a.what), a.out, tuple(a.window) if a.window else None)))
@@ -130,12 +134,16 @@ def main():
     elif a.stage == 'poses':
         import poses
         from clips import clip_index
+        obj = object_of(a.set)
         dirs = [path(r['folder']) for r in clip_index(a.set) if not a.clips or r['clip'] in a.clips.split(',')]
-        rc = poses.estimate(dirs)
-        if a.pose_check:
-            for d in dirs:
+        rc = poses.estimate(dirs, obj['mesh'])
+        for d in dirs:
+            if a.pose_check:
                 print('poses drawn in', rel(poses.pose_check(d)), flush=True)
-        print_checks('poses', [c for d in dirs if all(clip_file(d, 'poses', v).exists() for v in CFG['poses']['views']) for c in poses.pose_checks(d)])
+            if clip_file(d, 'depth_lag').exists():   # the correction's check images now show the registered object too
+                import depth_lag
+                print('check images refreshed:', ', '.join(rel(f) for f in depth_lag.check_images(d)), flush=True)
+        print_checks('poses', [c for d in dirs if all(clip_file(d, 'poses', v).exists() for v in CFG['poses']['views']) for c in poses.pose_checks(d, obj['mesh_extents_m'])])
         sys.exit(rc)
     elif a.stage == 'analyse':
         import series
@@ -152,7 +160,7 @@ def main():
     elif a.stage == 'friction':
         import friction, series
         out = path(a.out)
-        steps = a.steps.split(',')
+        steps = [s if s != 'forecast' else 'predict' for s in a.steps.split(',')]
         if 'plan' in steps or 'trays' in steps:
             clips_ = series.analyse([c for c in (series.load_clip(r) for r in records_for(a.sets)) if c is not None])
             for C in clips_:
@@ -165,9 +173,15 @@ def main():
         if 'fit' in steps:
             names = a.fits.split(',') if a.fits else friction.fit_names(out)
             friction.run_fits(out, names)
-        if 'forecast' in steps:
-            friction.in_simple(f'python scripts/friction.py forecast {rel(out)}', CFG['friction']['fit_timeout_s'])
-        if 'fit' in steps:
+        if 'predict' in steps:
+            rc = friction.in_simple(f'python scripts/friction.py predict {rel(out)}', CFG['friction']['fit_timeout_s'])
+            if rc == 0:
+                import reports
+                files = reports.prediction_series(out)
+                print(f'PREDICTIONS in {rel(out / "fits" / "predictions.json")}; {len(files)} per-throw figures in {rel(out / "fits" / "series")}', flush=True)
+            else:
+                print(f'PREDICT failed in the SIMPLE container (exit {rc})', flush=True)
+        if 'fit' in steps or 'predict' in steps:
             print_checks('friction', friction.fit_checks(out))
     elif a.stage == 'report':
         import reports, series
