@@ -444,11 +444,17 @@ def analyse_checks(clips, dd, checks):
         out.append(check('accepted left-camera slide rows', left >= need, f'{left} of {len(slide)} slide rows',
                          f'at least {need}, friction.min_slide_samples; with fewer the friction stage leaves the throw out', look, clip, x=left))
         lo, hi = K['rest_height_mm']
+        if C['obj']['name'] != 'box':   # another object (the can): its resting half height, a priori +- 5 mm (the stored thresholds are the box's)
+            vert = [int(np.abs(np.asarray(dd['planes'][C['run']]['normal']) @ C['methods'][f'FP-{v[0].upper()}']['T'][k][:3, :3]).argmax())
+                    for v in VIEWS if f'FP-{v[0].upper()}' in C['methods'] for k in range(C['n']) if C['phase'][k] == 'rest' and C['methods'][f'FP-{v[0].upper()}']['acc'][k]]
+            half = float(np.asarray(C['obj']['dimensions_m'])[int(np.median(vert))] / 2) * 1000 if vert else None
+            lo, hi = (half - 5, half + 5) if half is not None else (lo, hi)
         posed = {m['cam'] for m in C['methods'].values()}
         hh = {v: heights.get((clip, v)) for v in VIEWS}
-        out.append(check('resting box centre above the board plane after the depth correction', all(x is None or lo <= x <= hi for x in hh.values()),
+        out.append(check('resting object centre above the board plane after the depth correction', all(x is None or lo <= x <= hi for x in hh.values()),
                          ', '.join(f'{v} {x:.1f} mm' if x is not None else f'{v} no accepted rest row' if v in posed else f'{v} not posed' for v, x in hh.items()),
-                         f'{lo:g}-{hi:g} mm per camera', look + ' and depth_correction.json (rest_height)', clip, x=hh))
+                         f'{lo:g}-{hi:g} mm per camera' + ('' if C['obj']['name'] == 'box' else f" (the {C['obj']['name']}'s resting half height, a priori +- 5 mm)"),
+                         look + ' and depth_correction.json (rest_height)', clip, x=hh))
         cor = correct_depth(C, dd['shifts_mm'], write=False)
         d = [np.linalg.norm(cor['left'][0][k][:3, 3] - cor['right'][0][k][:3, 3]) * 1000 for k in range(C['n'])
              if ph[k] == 'rest' and cor['left'][1][k] and cor['right'][1][k]] if {'left', 'right'} <= set(cor) else []
