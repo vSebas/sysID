@@ -143,7 +143,8 @@ def main():
             if clip_file(d, 'depth_lag').exists():   # the correction's check images now show the registered object too
                 import depth_lag
                 print('check images refreshed:', ', '.join(rel(f) for f in depth_lag.check_images(d)), flush=True)
-        print_checks('poses', [c for d in dirs if all(clip_file(d, 'poses', v).exists() for v in CFG['poses']['views']) for c in poses.pose_checks(d, obj['mesh_extents_m'])])
+        from common import poses_key
+        print_checks('poses', [c for d in dirs if all(clip_file(d, poses_key(), v).exists() for v in CFG['poses']['views']) for c in poses.pose_checks(d, obj['mesh_extents_m'])])
         sys.exit(rc)
     elif a.stage == 'analyse':
         import series
