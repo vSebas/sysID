@@ -47,8 +47,9 @@ the recordings (capture-settings file). Stored poses are never changed: the anal
 | `data/`, `checkpoints/`, `external/`, `.venv/`, `results/` | Recordings (read-only), weights, vendored repos, environment, outputs. Git-ignored. |
 
 Recordings live in `data/<collectionNNN>/<run>/` (metadata.yml with the camera calibration, trajectory.hdf5 with the time stamps, the two colour
-videos and depth arrays). The stored clip sets: `collection232_run16` (box on the white sheet, 20 throws) and `collection232_run18` (the can,
-prepared and gap-corrected, not posed by the pipeline), `collection231` (tablecloth, four throw directions, 64 throws), `collection229`
+videos and depth arrays). The stored clip sets: `collection232_run16` (box on the white sheet, 20 throws; friction 0.364 left / 0.357 right,
+stop prediction 2.2-2.3 %) and `collection232_run18` (the can on the same sheet, 12 throws; friction 0.318 / 0.321 with the cylinder body,
+stop prediction 2.5-2.8 %), `collection231` (tablecloth, four throw directions, 64 throws), `collection229`
 (tablecloth, five depth-sensor settings, 33 throws), and the earlier `collection226_228` and `collection221_223` (poses on the recorded depth,
 made before the gap correction existed) plus the robot check `collection224_robot`.
 

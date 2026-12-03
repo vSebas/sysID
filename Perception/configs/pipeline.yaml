@@ -33,7 +33,7 @@ clip_sets:
     selection: results/inputs/collection232_run16.json
     capture_settings: [results/inputs/capture_settings.json]
     folder: results/clips/collection232_run16
-  collection232_run18:              # white sheet, the can (LIBERO tomato sauce asset), 2026-11-29 (12 throws); prepared and gap-corrected, not posed by the pipeline yet
+  collection232_run18:              # white sheet, the can (LIBERO tomato sauce asset), 2026-11-29 (12 throws); posed, analysed and fitted by the pipeline on 2026-12-03 (EKI 0.318 / 0.321)
     selection: results/inputs/collection232_run18.json
     capture_settings: [results/inputs/capture_settings.json]
     folder: results/clips/collection232_run18
