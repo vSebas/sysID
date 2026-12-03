@@ -21,11 +21,13 @@ CLIP_FILES = dict(
     record='input.json',                       # cameras, review labels, selection entry (written last by prepare: its presence = prepared)
     images='prepare/images.npz',               # rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right (BGR)
     depth='prepare/depth.npz',                 # raw aligned depth of the same rows, validity flags
-    depth_lag='prepare/depth_lag.npz',         # optional (config depth_lag): the lag-corrected depth (correct stage), never written over depth.npz
+    depth_lag='prepare/depth_lag.npz',         # the gap-corrected depth (correct stage), never written over depth.npz
     masks='prepare/masks_{view}.npz',          # SAM2 masks, packed bits
     tray_masks='prepare/tray_masks_{view}.npz',   # tray clips with a tray prompt: SAM2 masks of the tray, packed bits
     mask_check='prepare/mask_check.jpg',
     depth_check='prepare/depth_check.jpg',     # the depth under the masks as height above the clip's own table plane
+    stage_check='prepare/stage_check_{view}.jpg',   # correct stage, full frames: colour + mask | recorded depth | corrected depth | poses (depth_lag.check_images)
+    lag_check='prepare/lag_check_{view}.jpg',  # correct stage, flight and slide rows zoomed, depth as height above the table: recorded | corrected, with the poses
     poses='poses/{view}.npz',                  # FoundationPose register: poses_cam (object-in-own-camera), completed, errors, config
     poses_log='poses/{view}.json',             # progress report of the same run
     poses_lag='poses/{view}_lag.npz',          # the same on the lag-corrected depth (config depth_lag on), next to the as-recorded poses
@@ -58,9 +60,20 @@ CFG = load_config(os.environ.get('PERCEPTION_CONFIG'))
 
 
 def lag_on():
-    """Config depth_lag.enabled: poses register on the lag-corrected depth (prepare/depth_lag.npz) into poses/<view>_lag.npz, and analyse and
-    friction read those poses. Off (the default): prepare/depth.npz and poses/<view>.npz, as every stored result."""
+    """Config depth_lag.enabled (the default): poses register on the gap-corrected depth (prepare/depth_lag.npz) into poses/<view>_lag.npz, and
+    analyse and friction read those poses. Off: prepare/depth.npz and poses/<view>.npz, as the results stored before 2026-11-29."""
     return bool((CFG.get('depth_lag') or {}).get('enabled'))
+
+
+def object_of(set_name=None):
+    """The object a clip set films (config clip_sets.<set>.object over the assets defaults): name, mesh (FoundationPose), mesh_extents_m (the
+    mesh's bounding box in its own frame, for heights and check images), dimensions_m (the real object in the mesh frame, for the fit) and shape
+    (None = the box; {kind: cylinder, radius_m, height_m} = an upright cylinder in the simulator, its axis the mesh axis `axis`)."""
+    a = CFG['assets']
+    o = dict(name='box', mesh=a['mesh'], mesh_extents_m=a['mesh_extents_m'], dimensions_m=a['box_dimensions_m'], shape=None)
+    if set_name and set_name in CFG['clip_sets']:
+        o.update(CFG['clip_sets'][set_name].get('object') or {})
+    return o
 
 
 def depth_key():
