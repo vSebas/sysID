@@ -9,11 +9,9 @@ and the depth-corrected series are written as separate files into the clip folde
 import json
 from pathlib import Path
 import numpy as np
-from common import CFG, CLIP_FILES, ROOT, VIEWS, D2, path, rel, summary, rot_angle_deg, tilt_deg, d2_resolve, chordal_mean, clip_file, depth_key, lag_on, poses_key
+from common import CFG, CLIP_FILES, ROOT, VIEWS, D2, path, rel, summary, rot_angle_deg, tilt_deg, d2_resolve, chordal_mean, clip_file, depth_key, lag_on, poses_key, object_of
 
 A = CFG['analysis']
-EXT = np.array(CFG['assets']['mesh_extents_m'])
-REAL = np.array(CFG['assets']['box_dimensions_m'])
 D2_RULE = ('Per camera, samples in time order: the first accepted sample keeps its raw orientation (the right camera instead takes the symmetric '
            'equivalent closest to the left camera at that row when the left camera has an accepted sample there); every later sample takes the '
            'symmetric equivalent (identity or a 180-degree turn about one box axis) closest to the last ACCEPTED sample; rejected samples are resolved '
@@ -94,6 +92,8 @@ def load_clip(rec):
     phase = phases(meta, clock, n, rec['motion'])
     gap = {'left': np.r_[False, np.diff(tL) * 1e3 >= A['gap_ms']], 'right': np.r_[False, np.diff(tR) * 1e3 >= A['gap_ms']]}
     W = {v: np.array(meta['cameras'][v]['W']) for v in VIEWS}
+    obj = object_of(rec.get('set'))   # the filmed object: its mesh extents give the heights of the lowest point and of the resting face
+    ext = np.array(obj['mesh_extents_m'])
     methods = {}
     for v in VIEWS:
         f = clip_file(o, poses_key(), v)
@@ -109,10 +109,10 @@ def load_clip(rec):
         m['seg'] = segments(ok, phase, gap[v])
         m['tilt'] = np.array([tilt_deg(R[k]) if ok[k] else np.nan for k in range(n)])
         m['vert'] = np.array([int(np.abs(R[k][2, :]).argmax()) if ok[k] else -1 for k in range(n)])
-        m['zlow'] = np.array([p[k, 2] - float(np.abs(R[k][2, :]) @ EXT) / 2 if ok[k] else np.nan for k in range(n)])
-        m['ztab'] = np.array([p[k, 2] - EXT[m['vert'][k]] / 2 if ok[k] else np.nan for k in range(n)])
+        m['zlow'] = np.array([p[k, 2] - float(np.abs(R[k][2, :]) @ ext) / 2 if ok[k] else np.nan for k in range(n)])
+        m['ztab'] = np.array([p[k, 2] - ext[m['vert'][k]] / 2 if ok[k] else np.nan for k in range(n)])
         methods[f'FP-{v[0].upper()}'] = m
-    return dict(rec=rec, o=o, meta=meta, tL=tL, tR=tR, clock=clock, n=n, phase=phase, gap=gap, methods=methods, W=W,
+    return dict(rec=rec, o=o, meta=meta, tL=tL, tR=tR, clock=clock, n=n, phase=phase, gap=gap, methods=methods, W=W, obj=obj, ext=ext,
                 cams={v: W[v][:3, 3] for v in VIEWS}, rows=z['rows'], run=rec['source'], cal=meta.get('calibration_id'))
 
 
@@ -409,7 +409,7 @@ def correction_checks(clips, corrected, planes):
                 heights.append(dict(clip=C['rec']['clip'], camera=v, calibration=(C['cal'] or '')[:8], rest_samples=len(ks),
                                     before_mm=round(float(np.median([n @ m['T'][k][:3, 3] - d for k in ks])) * 1000, 2),
                                     after_mm=round(float(np.median([n @ cor[v][0][k][:3, 3] - d for k in ks])) * 1000, 2),
-                                    mesh_half_extent_mm=round(float(np.median([EXT[a] / 2 for a in vert]) * 1000), 2)))
+                                    mesh_half_extent_mm=round(float(np.median([C['ext'][a] / 2 for a in vert]) * 1000), 2)))
     cals = sorted({h['calibration'] for h in heights})
     return dict(lr_gap=dict(rest_pairs=len(gap_b), before_mm=summary(gap_b), after_mm=summary(gap_a)), rest_height=heights,
                 rest_height_summary={v: dict(before_mm=summary([h['before_mm'] for h in heights if h['camera'] == v]),
@@ -570,6 +570,7 @@ def robot_check(shifts=None):
     x0, y0 = rc['table_point_xy_m']
     table_mm = float((pl['d'] - pl['normal'][0] * x0 - pl['normal'][1] * y0) / pl['normal'][2]) * 1000
     res, S = dict(rows=int(len(tL)), series={}), {}
+    EXT = np.array(object_of('collection224_robot')['mesh_extents_m'])
     for v in VIEWS:
         name = f'FP-{v[0].upper()}'
         q = np.load(clip_file(o, 'poses', v))

@@ -222,7 +222,7 @@ def prepare_checks(rec):
         jump[v] = max(r) if r else None
         depth = dz[v].astype(np.float32) * float(dz['scale_m_per_unit'])
         _, px, _, plane = table_filter(masks, depth, np.array(meta['cameras'][v]['K'], float), np.array(meta['cameras'][v]['W'], float),
-                                       CFG['poses']['table_filter']['margin_mm'], 0)
+                                       CFG['checks']['table_depth_margin_mm'], 0)
         with_depth = sum(int((masks[k].astype(bool) & (depth[k] > 0)).sum()) for k in rest)
         share[v] = float(px[rest, 1].sum()) / with_depth if rest and with_depth and 'normal' in plane else None
     look = f"{rel(clip_file(o, 'mask_check'))} (prepare --mask-check)"
@@ -395,17 +395,10 @@ def entry_changes(record, e):
     return [k for k in PREPARED_FROM if not same(k, old.get(k), e.get(k))]
 
 
-def depth_frame_shift():
-    """prepare.depth_frame_shift per camera, in frames (0 where not set: clips prepared before the setting existed had no shift)."""
-    s = PREP.get('depth_frame_shift') or {}
-    return {v: int(s.get(v, 0)) for v in VIEWS}
-
-
 def plan_clip(e, time_base):
-    """Rows, capture times, depth validity and timestamp diagnostics of one selection entry (nothing written). With a depth frame shift k
-    (prepare.depth_frame_shift) a row's depth is its camera's depth frame k captures later by the frame counter; when that frame was never
-    saved (a capture gap) or lies past the recording's end, the row gets no depth (zeroed and flagged, as over depth_offset_limit_ms), never a
-    frame from another time. The RGB-depth offset test stays on the row's own recorded colour/depth pair."""
+    """Rows, capture times, depth validity and timestamp diagnostics of one selection entry (nothing written). Each row's depth is the depth
+    frame recorded with it; a pair whose capture times differ by more than depth_offset_limit_ms gets no depth (zeroed and flagged). The
+    depth-colour gap of a moving box is corrected later (scripts/depth_lag.py), optionally with the camera's next depth frame."""
     import cv2, yaml
     src = run_dir(e['source'])
     meta_src = run_dir(e.get('calibration_from') or e['source'])
@@ -433,15 +426,7 @@ def plan_clip(e, time_base):
     times = clocks['left_color_capture'][rows]
     offsets = {v: ts[f'cam_{v}_color_hw_ts'][rows] - ts[f'cam_{v}_depth_hw_ts'][rows] for v in VIEWS}   # ms, colour minus depth
     valid = {v: np.abs(offsets[v]) <= PREP['depth_offset_limit_ms'] for v in VIEWS}
-    shift, depth_rows, gone = depth_frame_shift(), {}, {}
-    for v in VIEWS:   # the trajectory row holding each row's depth frame, k captures later by this camera's depth frame counter
-        frame = ts[f'cam_{v}_depth_hw_frame']
-        u, first = np.unique(frame, return_index=True)
-        want = frame[rows] + shift[v]
-        i = np.minimum(np.searchsorted(u, want), len(u) - 1)
-        gone[v] = u[i] != want
-        depth_rows[v] = np.where(gone[v], rows, first[i]) if shift[v] else rows
-        valid[v] = valid[v] & ~gone[v]
+    depth_rows = {v: rows for v in VIEWS}   # the trajectory row holding each row's depth frame (its own; kept in depth.npz for the record)
     camera_offset_ms = ts['cam_right_color_hw_ts'][rows] - ts['cam_left_color_hw_ts'][rows]
     idx = lambda lo, hi: [int(k) for k in np.flatnonzero((clock[rows] >= lo) & (clock[rows] <= hi))]
     pct = lambda x: [round(float(np.percentile(np.abs(x), q)), 3) for q in (50, 95, 100)]
@@ -449,10 +434,9 @@ def plan_clip(e, time_base):
                 clip_capture_dt_ms_median_max=[round(float(np.median(np.diff(times)) * 1e3), 2), round(float(np.max(np.diff(times)) * 1e3), 2)],
                 right_minus_left_capture_ms_abs_p50_p95_max=pct(camera_offset_ms))
     depth = {v: dict(rgb_depth_offset_ms_abs_p50_p95_max=pct(offsets[v]), limit_ms=PREP['depth_offset_limit_ms'],
-                     invalid_clip_indices=[int(k) for k in np.flatnonzero(~valid[v])], frame_shift=shift[v],
-                     shifted_frame_missing_clip_indices=[int(k) for k in np.flatnonzero(gone[v])]) for v in VIEWS}
+                     invalid_clip_indices=[int(k) for k in np.flatnonzero(~valid[v])]) for v in VIEWS}
     return dict(src=src, meta=meta, n=n, rows=rows, times=times, step_start_s=clocks['step_start'][rows], right_capture_s=ts['cam_right_color_hw_ts'][rows] / 1e3 - s0,
-                camera_offset_ms=camera_offset_ms, offsets=offsets, valid=valid, shift=shift, depth_rows=depth_rows, diag=diag, depth=depth, seed_clock_s=float(clock[seed]),
+                camera_offset_ms=camera_offset_ms, offsets=offsets, valid=valid, depth_rows=depth_rows, diag=diag, depth=depth, seed_clock_s=float(clock[seed]),
                 motion_rows=[idx(lo, hi) for lo, hi in e.get('motion_intervals_s', [])],
                 release_rows=idx(*e['release_landing_s']) if e.get('release_landing_s') else None)
 
@@ -620,7 +604,7 @@ def depth_check(clip):
     clip = Path(clip)
     meta, inp, dz = json.loads(clip_file(clip, 'record').read_text()), dict(np.load(clip_file(clip, 'images'))), np.load(clip_file(clip, 'depth'))
     lo, hi = DEPTH_CHECK_MM
-    margin = CFG['poses']['table_filter']['margin_mm']
+    margin = CFG['checks']['table_depth_margin_mm']
     colour = lambda h_mm: cv2.applyColorMap(np.uint8(np.clip((h_mm - lo) / (hi - lo), 0, 1) * 255), cv2.COLORMAP_TURBO)
     half, zoom, font, tiles, cam = 70, 3, cv2.FONT_HERSHEY_SIMPLEX, [], {}
     for v in VIEWS:
@@ -676,31 +660,30 @@ def depth_check(clip):
 
 def prepare(set_name, only=None, check_masks=False, check_depth=False):
     """Prepare every selection entry of a clip set (or only the named clips) into <set folder>/<clip>/ (layout: common.CLIP_FILES): the images
-    (rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right BGR images), the depth (raw uint16 aligned depth of the same rows,
-    or prepare.depth_frame_shift frames later, see plan_clip; scale ASSUMED 0.001 m/unit, frames over the RGB-depth offset limit zeroed and flagged) and the SAM2 masks (packed) in prepare/, and the record
+    (rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right BGR images), the depth (raw uint16 aligned depth of the same rows;
+    scale ASSUMED 0.001 m/unit, frames over the RGB-depth offset limit zeroed and flagged) and the SAM2 masks (packed) in prepare/, and the record
     input.json at the top, written last; with check_masks / check_depth also the mask / depth check image (see mask_check, depth_check; drawn
-    for clips prepared earlier too). A clip whose record exists is kept as it is when its entry still matches the record (entry_changes) and
-    it was prepared with the current prepare.depth_frame_shift (a record without one had none); otherwise prepare stops before writing
-    anything and says what differs. The clips of one recording are prepared one after the other, its videos decoded and its depth streamed
-    once for all of them (depth_frames)."""
-    cs = clip_set(set_name)
+    for clips prepared earlier too). A clip whose record exists is kept as it is when its entry still matches the record (entry_changes);
+    otherwise prepare stops before writing anything and says what differs. The clips of one recording are prepared one after the other, its
+    videos decoded and its depth streamed once for all of them (depth_frames)."""
+    from common import object_of
+    cs, obj = clip_set(set_name), object_of(set_name)
     sel_path = path(cs['selection'])
     raw = sel_path.read_bytes()
     sel = json.loads(raw)
     records = [r for f in cs.get('capture_settings', []) if path(f).exists() for r in json.loads(path(f).read_text())['recordings']]
     entries = [e for e in sel['runs'] if not only or e['clip'] in only]
     plans = {e['clip']: (e, check_entry(e, records), plan_clip(e, sel['time_base'])) for e in entries}   # every check before any write
-    changed, shift = {}, depth_frame_shift()   # a kept clip keeps the rows, masks, labels and depth it was prepared with: no silent reuse
+    changed = {}   # a kept clip keeps the rows, masks, labels and depth it was prepared with: no silent reuse
     for clip, (e, _, _) in plans.items():
         f = clip_file(path(cs['folder']) / clip, 'record')
         if f.exists():
-            r = json.loads(f.read_text())
-            k = entry_changes(r, e) + (['depth_frame_shift (config prepare.depth_frame_shift)'] if r.get('depth_frame_shift', {v: 0 for v in VIEWS}) != shift else [])
+            k = entry_changes(json.loads(f.read_text()), e)
             if k:
                 changed[clip] = (k, f.parent)
     if changed:
-        raise SystemExit('selection entries or the depth frame shift changed after their clips were prepared (prepare would keep the old clips):\n' + '\n'.join(
-            f'  {c}: {", ".join(k)} differ from {rel(d / CLIP_FILES["record"])}; move {rel(d)} away and prepare it again, or restore the entry (or the config)'
+        raise SystemExit('selection entries changed after their clips were prepared (prepare would keep the old clips):\n' + '\n'.join(
+            f'  {c}: {", ".join(k)} differ from {rel(d / CLIP_FILES["record"])}; move {rel(d)} away and prepare it again, or restore the entry'
             for c, (k, d) in changed.items()))
     todo = [c for c in plans if not clip_file(path(cs['folder']) / c, 'record').exists()]
     rows_of, cache = {}, {}   # per recording the rows its clips still to prepare need (colour; depth per camera): read once for all of them
@@ -748,12 +731,12 @@ def prepare(set_name, only=None, check_masks=False, check_depth=False):
                             **{f'{v}_{k}': a for v in VIEWS for k, a in (('rgb_depth_offset_ms', p['offsets'][v]), ('depth_valid', p['valid'][v]),
                                                                           ('depth_rows', p['depth_rows'][v]))})
         exposure, gain = e['settings']['exposure'], e['settings']['gain']
-        mesh = path(CFG['assets']['mesh'])
+        mesh = path(obj['mesh'])
         meta = dict(source=e['source'], clip=clip, exposure_setting=exposure, gain=gain, exposure_unit_us=100, exposure_time_ms=None if exposure is None else exposure * 0.1,
                     auto_exposure=exposure is None and gain is None, start_s=float(p['times'][0]), end_s=float(p['times'][-1]), rows=len(p['rows']), seed_index=0,
                     seed_row=int(p['rows'][0]), cameras=cameras(p['meta']), calibration_id=p['meta']['active_calibration_id'],
                     color_distortion_coeffs={v: p['meta']['camera_info'][v]['color_intrinsics']['coeffs'] for v in VIEWS},
-                    dimensions_m=CFG['assets']['mesh_extents_m'], mesh=dict(obj=rel(mesh), sha1=hashlib.sha1(mesh.read_bytes()).hexdigest()),
+                    object=obj['name'], dimensions_m=obj['mesh_extents_m'], mesh=dict(obj=rel(mesh), sha1=hashlib.sha1(mesh.read_bytes()).hexdigest()),
                     time_axis='times = cam_left_color_hw_ts / 1000 - first trajectory row step_start, seconds (actual left capture time); step_start_s and right_capture_s on the same zero',
                     selection=dict(path=rel(sel_path), sha1=hashlib.sha1(raw).hexdigest(), time_base=sel['time_base'], entry=e, seed_clock_s=p['seed_clock_s']),
                     motion_review=dict(intervals_s=e.get('motion_intervals_s', []), time_base=sel['time_base'], clip_indices=p['motion_rows']),
@@ -761,7 +744,7 @@ def prepare(set_name, only=None, check_masks=False, check_depth=False):
                     capture_record=None if rec is None else {k: rec.get(k) for k in ('collection', 'run', 'exposure_setting', 'gain', 'how_known', 'settings_source')},
                     timestamp_diagnostics=p['diag'], depth=dict(p['depth'], scale_m_per_unit=PREP['depth_scale_m_per_unit'],
                                                                 scale_source='ASSUMPTION: 0.001 m per raw unit (earlier live SDK readback); not saved with the recordings'),
-                    depth_frame_shift=p['shift'], prepared_by='scripts/clips.py prepare')
+                    prepared_by='scripts/clips.py prepare')
         if e.get('calibration_from'):
             meta['calibration_note'] = f'calibration borrowed from {e["calibration_from"]}, not recorded with this run'
         write_json(clip_file(out, 'record'), meta)

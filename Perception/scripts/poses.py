@@ -1,13 +1,12 @@
 """FoundationPose register on every row of a prepared clip, each camera of poses.views (both in every stored run): one independent registration
-per row from that row's SAM2 mask and aligned depth, textured LIBERO mesh, identity symmetry. Outputs per clip and camera in the clip folder's
-poses/ (layout: common.CLIP_FILES):
-poses/<view>.npz (rows, times, poses_cam = camera_from_object 4x4 in metres, completed, selected, per_frame_s, errors, config, mode; with
-poses.table_filter on also table_filter_px and table_filter_status, see table_filter) and poses/<view>.json, a progress report. A rerun
-resumes: rows already completed are kept when the recorded config (mesh content, inputs digest, rows, table filter) matches, otherwise the
-job stops. With depth_lag on (config) the input depth is prepare/depth_lag.npz and the outputs are poses/<view>_lag.npz and .json, next to the
-as-recorded ones; a new lag output takes the as-recorded pose of every row whose depth the correction left unchanged (<view>_lag_changed false),
-when poses/<view>.npz exists and its recorded config matches the as-recorded inputs, and registers only the changed rows (rows_reused in the
-progress report).
+per row from that row's SAM2 mask and aligned depth, the textured mesh of the clip set's object (common.object_of), identity symmetry. Outputs
+per clip and camera in the clip folder's poses/ (layout: common.CLIP_FILES):
+poses/<view>.npz (rows, times, poses_cam = camera_from_object 4x4 in metres, completed, selected, per_frame_s, errors, config, mode) and
+poses/<view>.json, a progress report. A rerun resumes: rows already completed are kept when the recorded config (mesh content, inputs digest,
+rows) matches, otherwise the job stops. With depth_lag on (the default) the input depth is prepare/depth_lag.npz and the outputs are
+poses/<view>_lag.npz and .json, next to the as-recorded ones; a new lag output takes the as-recorded pose of every row whose depth the correction
+left unchanged (<view>_lag_changed false), when poses/<view>.npz exists and its recorded config matches the as-recorded inputs, and registers
+only the changed rows (rows_reused in the progress report).
 
 Container side (inside sia-foundationpose, from its working folder /perception = Perception/):
   python -u scripts/poses.py run --mesh assets/libero_butter_s0.01/libero_butter_visual.obj CLIP_DIR [CLIP_DIR ...]
@@ -61,10 +60,7 @@ def view_inputs(clip, view, mesh_path, mesh_sha1, asset, key=None):
     config = dict(run=clip.name, view=view, model='foundationpose', mode='register', frame_stride=1, limit=None, rows=len(rows),
                   mesh=os.path.relpath(mesh_path, ROOT), mesh_sha1=mesh_sha1, depth_scale_m_per_unit=depth_scale,
                   input_sha1=digest.hexdigest(), asset_files=asset, symmetry='identity', label=mesh_path.stem)
-    tf = CFG['poses'].get('table_filter') or {}
-    if tf.get('enabled'):   # recorded only when on, so the outputs of earlier runs (no filter) stay resumable
-        config['table_filter'] = dict(margin_mm=tf['margin_mm'], min_pixels=tf['min_pixels'])
-    if key != 'depth':   # likewise: the lag-corrected depth (config depth_lag)
+    if key != 'depth':   # recorded only then, so the outputs of earlier runs stay resumable: the lag-corrected depth (config depth_lag)
         config['depth'] = CLIP_FILES[key]
     return dict(rows=rows, times=times, K=K, W=np.asarray(meta['cameras'][view]['W'], dtype=float), images=images, masks=masks, depths=depths,
                 depth_ok=depth_ok, depth_scale=depth_scale), json.loads(json.dumps(config))
@@ -173,13 +169,13 @@ def plane_heights(depth, K, W, plane, vv, uu):
 
 
 def table_filter(masks, depths, K, W, margin_mm, min_pixels):
-    """Mask pixels whose depth lies on the table, removed before FoundationPose sees a row (poses.table_filter in configs/pipeline.yaml; the
-    stored masks in prepare/ stay unchanged). The table is table_plane(), from the clip's own raw depth, so the raw-depth range offset (11-23 mm
-    per camera and calibration) needs no correction: the box and the table carry the same offset. A mask pixel with depth whose point lies less
-    than margin_mm above that plane is removed. Tolerance, measured on six clips of four calibrations: plane residual sigma 2.0-3.5 mm, top face
-    of a box at rest 21-28 mm above the plane (box 24-26 mm thick), so margin_mm 8 removes the table (about 2.3-4 sigma) and keeps the top face
-    and the upper part of the sides. A row left with fewer than min_pixels mask pixels keeps its unfiltered mask (fallback). Returns the masks
-    given to FoundationPose, per row [mask pixels, removed pixels] and status ('filtered' or 'fallback: ...'), and the plane."""
+    """Mask pixels whose depth lies on the table (the prepare check "mask pixels at table depth at rest"; the stored masks stay unchanged). The
+    table is table_plane(), from the clip's own raw depth, so the raw-depth range offset (11-23 mm per camera and calibration) needs no
+    correction: the box and the table carry the same offset. A mask pixel with depth whose point lies less than margin_mm above that plane
+    counts as table (plane residual sigma 2.0-3.5 mm, top face of a box at rest 21-28 mm above the plane, so margin_mm 8 separates them). A row
+    left with fewer than min_pixels mask pixels keeps its unfiltered mask (fallback). Returns the filtered masks, per row [mask pixels, removed
+    pixels] and status ('filtered' or 'fallback: ...'), and the plane. Feeding the filtered masks to FoundationPose was tried and changed no
+    pose (results/tests/mask_experiment, table_pixels): the pose stage uses the masks as they are."""
     plane = table_plane(masks, depths, K, W)
     px, status = np.zeros((len(masks), 2), int), []
     if 'normal' not in plane:
@@ -227,12 +223,6 @@ def register_view(model, clip, view, mesh_path, mesh_sha1, asset, model_load_s):
     d, config = view_inputs(clip, view, mesh_path, mesh_sha1, asset)
     rows, times, K, images, masks, depths, depth_ok, depth_scale = (d[k] for k in ('rows', 'times', 'K', 'images', 'masks', 'depths', 'depth_ok', 'depth_scale'))
     n = len(rows)
-    table = {}   # per-row record of the table filter, written with the poses when it is on
-    if 'table_filter' in config:
-        masks, px, status, plane = table_filter(masks, depths, K, d['W'], config['table_filter']['margin_mm'], config['table_filter']['min_pixels'])
-        table = dict(table_filter_px=px, table_filter_status=np.array(status))
-        print(clip.name, view, f'table filter: plane sigma {plane.get("sigma_mm")} mm, {status.count("filtered")}/{n} rows filtered, '
-              f'{int(px[:, 1].sum())} of {int(px[:, 0].sum())} mask pixels removed', flush=True)
     out, side = clip_file(clip, poses_key(), view, make=True), clip_file(clip, poses_key(log=True), view)
     selected = np.ones(n, bool)
     poses, per_frame_s, completed, errors, mode, invocations = np.full((n, 4, 4), np.nan), np.full(n, np.nan), np.zeros(n, bool), [''] * n, [''] * n, []
@@ -257,7 +247,7 @@ def register_view(model, clip, view, mesh_path, mesh_sha1, asset, model_load_s):
     def checkpoint():
         failed = completed & (np.array(errors) != '')
         save_atomic(out, lambda f: np.savez_compressed(f, rows=rows, times=times, poses_cam=poses, completed=completed, selected=selected, per_frame_s=per_frame_s,
-                                                       errors=np.array(errors), config=np.array(json.dumps(config)), mode=np.array(mode), **table))
+                                                       errors=np.array(errors), config=np.array(json.dumps(config)), mode=np.array(mode)))
         report = dict(model='foundationpose', depth_scale_m_per_unit=depth_scale, source_view=view, model_load_s=model_load_s, fp_mode='register', config=config,
                       depth=config.get('depth', CLIP_FILES['depth']),
                       status='in_progress' if (~completed).any() else 'complete', rows=n, selected=n, pending=int((~completed).sum()), failed=int(failed.sum()),
@@ -265,9 +255,6 @@ def register_view(model, clip, view, mesh_path, mesh_sha1, asset, model_load_s):
                       note='completed counts rows that were run, failed ones included; finite_poses is availability only')
         if reused is not None or (side.exists() and 'rows_reused' in json.loads(side.read_text())):
             report['rows_reused'] = reused['note'] if reused is not None else json.loads(side.read_text())['rows_reused']
-        if table:
-            report['table_filter'] = dict(plane=plane, rows_filtered=status.count('filtered'), rows_fallback=n - status.count('filtered'),
-                                          mask_px=int(px[:, 0].sum()), removed_px=int(px[:, 1].sum()))
         save_atomic(side, lambda f: f.write(json.dumps(report, indent=2).encode()))
 
     if not todo:
@@ -383,17 +370,18 @@ def pose_check(clip):
     return write_image(clip_file(clip, 'pose_check', make=True), sheet)
 
 
-def pose_checks(clip):
+def pose_checks(clip, ext=None):
     """Pose checks of one clip from its files (host side; thresholds: checks in the config): rows without a pose per camera, and rest rows (after
     the last motion row) whose box lies below the table, i.e. whose lowest corner is more than checks.below_table_rest_mm under table_plane() of
     the clip's own raw depth (raw poses and that plane carry the same depth offset, so no correction is needed). With depth_lag on: the lag
     poses; rows that lost their depth to the lag correction's frame shift are counted apart from the rows without a pose, and the slide rows
-    whose lowest corner lies more than analysis.below_table_mm under that plane are compared between the lag poses and the as-recorded ones."""
+    whose lowest corner lies more than analysis.below_table_mm under that plane are compared between the lag poses and the as-recorded ones.
+    ext = the object's mesh extents (default: the ones the clip was prepared with, input.json dimensions_m)."""
     from common import check
     K_, clip = CFG['checks'], Path(clip)
     meta, dz = json.loads(clip_file(clip, 'record').read_text()), np.load(clip_file(clip, depth_key()))
     mot = sorted({int(k) for ix in (meta.get('motion_review') or {}).get('clip_indices', []) for k in ix})
-    ext = np.array(CFG['assets']['mesh_extents_m'])
+    ext = np.array(ext if ext is not None else meta.get('dimensions_m') or CFG['assets']['mesh_extents_m'])
     missing, below, lowest, rest_n, lost, slide_below = {}, {}, {}, {}, {}, {}
     if lag_on():
         dz0 = np.load(clip_file(clip, 'depth'))
@@ -447,12 +435,13 @@ def pose_checks(clip):
     return out
 
 
-def estimate(clip_dirs):
+def estimate(clip_dirs, mesh=None):
     """Host side: run() in the FoundationPose container under the shared GPU lock, killed (whole process group) after poses.timeout_s; leftovers
-    of this script are killed in the container before the lock is released. Starts the container if needed and stops it again if it started it."""
+    of this script are killed in the container before the lock is released. Starts the container if needed and stops it again if it started it.
+    mesh = the object's mesh (default: assets.mesh, the butter box; a clip set's object may name another, common.object_of)."""
     c, P = CFG['containers'], CFG['poses']
     name = c['foundationpose']
-    cfg = os.environ.get('PERCEPTION_CONFIG')   # the container reads the same config (poses.table_filter): a path under Perception/
+    cfg = os.environ.get('PERCEPTION_CONFIG')   # the container reads the same config (depth_lag.enabled, poses.views): a path under Perception/
     if cfg and rel(path(cfg)).startswith('..'):
         raise SystemExit(f'PERCEPTION_CONFIG {cfg} is outside Perception/, which the container does not see')
     env = f"-e {c['python_env']}" + (f' -e PERCEPTION_CONFIG={rel(path(cfg))}' if cfg else '')
@@ -460,7 +449,7 @@ def estimate(clip_dirs):
     if not running:
         subprocess.run(['docker', 'start', name], check=True, capture_output=True)
     args = ' '.join(rel(Path(d)) for d in clip_dirs)
-    inner = (f"docker exec {env} {name} timeout -s KILL {P['timeout_s']} python -u scripts/poses.py run --mesh {CFG['assets']['mesh']} "
+    inner = (f"docker exec {env} {name} timeout -s KILL {P['timeout_s']} python -u scripts/poses.py run --mesh {mesh or CFG['assets']['mesh']} "
              f"--threads {P['threads']} --seed {P['seed']} {args}; rc=$?; docker exec {name} pkill -KILL -f 'scripts/poses.py run' >/dev/null 2>&1; exit $rc")
     try:
         return subprocess.run(['flock', CFG['paths']['gpu_lock'], 'bash', '-c', inner]).returncode
