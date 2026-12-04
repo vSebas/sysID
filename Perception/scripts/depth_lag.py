@@ -1,15 +1,14 @@
-"""Depth-colour gap correction (config depth_lag, on by default). The depth image lags its colour image by a few milliseconds, so on a moving box
-the depth sits behind the colour mask (results/tests/depth_lag, results/tests/depth_exposure). Two steps, between prepare and poses:
+"""Depth-colour gap correction (config depth_lag). The depth image lags its colour image by a few milliseconds, so on a moving box the depth sits
+behind the colour mask. Two steps, between prepare and poses:
 
-  pipeline.py lag --sets NAME [--out DIR]       measures the gap per run and camera from a set's own hand throws; writes DIR/lag_<sets>.json and
+  pipeline.py lag --sets NAME [--out DIR]       measures the gap per run and camera from a set's own throws; writes DIR/lag_<sets>.json and
                                                 prints the depth_lag.values block to paste into the config (nothing else is changed)
   pipeline.py correct --set NAME [--clips a,b]  writes prepare/depth_lag.npz next to prepare/depth.npz (never over it) and the two check images
-                                                (check_images). Every hand throw needs measured values for its clip, run or clip set in
+                                                (check_images). Every throw needs measured values for its clip, run or clip set in
                                                 depth_lag.values, or the explicit opt-out `recorded` there (the recorded depth is kept);
-                                                otherwise the stage stops before writing anything and names the lag command. Tray and robot
-                                                clips (no throw to measure the gap on) keep their recorded depth.
+                                                otherwise the stage stops before writing anything and names the lag command.
 
-Lag method (results/tests/depth_lag): per row and camera, the colour mask and the box in the depth image (pixels within 60 px of the mask that lie
+Lag method (first measured in the archived test depth_lag): per row and camera, the colour mask and the box in the depth image (pixels within 60 px of the mask that lie
 8-60 mm above the clip's own raw table plane, poses.table_plane; the connected blob overlapping the mask's 45 px surroundings most, 0.3-3x the
 mask area) are both cut by the plane 13 mm above the table along their camera rays; offset = blob centroid minus mask centroid on that plane,
 minus the clip's rest offset (median over at least 3 rest rows; a clip whose rest offset exceeds 30 mm is not measured: the blob is another
@@ -23,25 +22,24 @@ Correction, one method for both cameras, on the rows of depth_lag.phases that ha
 captures later (the frame counter; a frame never saved or past the end leaves the row without depth, flagged in <view>_depth_valid), then the
 pixels within region_px of the box mask and of its shifted copy are moved by the box's image displacement over the lag (lag_ms x the velocity,
 minus const_mm along the motion when faster than min_speed_m_s), each moved depth value scaled so that its point keeps its height above the
-clip's own table plane: z_new = z_old (n . R K^-1 p_src) / (n . R K^-1 p_dst) (a plain image shift at fixed depth values moved the points
-sideways to the optical axis, which lowered them on a camera looking steeply down, and was dropped: results/tests/depth_exposure, fifth
-follow-up). Rest and pre-release rows keep their recorded depth unless listed in depth_lag.phases. depth_lag.npz has the keys of depth.npz
+clip's own table plane: z_new = z_old (n . R K^-1 p_src) / (n . R K^-1 p_dst) (a shift at fixed depth values would move the points sideways to
+the optical axis and lower them on a camera looking steeply down). Rest and pre-release rows keep their recorded depth unless listed in
+depth_lag.phases. depth_lag.npz has the keys of depth.npz
 (depth_rows and depth_valid of the corrected depth) plus <view>_lag_changed (rows whose depth differs from depth.npz) and lag_correction (JSON
 per camera: values and where they came from, rows moved, rows left without depth, and the lag method's measurements before and after: median
 lag, misalignment along the motion and share of the mask at table depth on fast slide rows).
 
 Check images (check_images, written by correct and refreshed by poses), per camera: prepare/stage_check_<view>.jpg, one row per frame with the
 full frames at half size: colour with the mask outline (green) | recorded depth | corrected depth (dark = near; black = no depth) | colour with
-the registered object drawn, yellow from the recorded depth, magenta from the corrected depth (only the poses that exist); and
-prepare/lag_check_<view>.jpg, the flight and slide frames zoomed around the box, the depth drawn as height above the clip's own table plane
-(colour scale of clips.depth_check): colour | recorded depth | corrected depth, mask outline green, poses as above. A gap that is corrected
-shows as the depth's box moving from behind the mask onto it."""
+the registered object drawn in magenta (once the poses exist); and prepare/lag_check_<view>.jpg, the flight and slide frames zoomed around the
+box, the depth drawn as height above the clip's own table plane (colour scale of clips.depth_check): colour | recorded depth | corrected depth,
+mask outline green, the registered object in magenta. A gap that is corrected shows as the depth's box moving from behind the mask onto it."""
 import json
 from pathlib import Path
 import numpy as np
 from common import CFG, VIEWS, check, clip_file, path, rel, write_image, write_json
 
-RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded depth is kept (old sets, or a recording whose gap is not worth measuring)
+RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded depth is kept
 
 H_MID, H_LO, H_HI, MARGIN = 0.013, 0.008, 0.060, 60   # m, m, m, px (the lag method's planes and window)
 PAIR_MS, BIAS_MAX_MM, OUTLIER_MM = 5.0, 30.0, 60.0
@@ -112,16 +110,15 @@ def move_height_preserving(dep, mask, d, K, W, nrm, region_px):
     return out
 
 
-def load(o, depth_key='depth'):
-    """A prepared clip: record, images (times only), depth and masks of both cameras, phases."""
+def load(o):
+    """A prepared clip: record, images (times only), recorded depth and masks of both cameras, phases."""
     from series import phases
     meta = json.loads(clip_file(o, 'record').read_text())
-    im, dz = np.load(clip_file(o, 'images')), np.load(clip_file(o, depth_key))
+    im, dz = np.load(clip_file(o, 'images')), np.load(clip_file(o, 'depth'))
     n = len(im['rows'])
-    from clips import motion_of
     masks = {v: np.unpackbits(np.load(clip_file(o, 'masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640).astype(bool) for v in VIEWS}
     return dict(o=o, meta=meta, rows=im['rows'], times={'left': im['times'], 'right': im['right_capture_s']}, n=n,
-                ph=phases(meta, im['step_start_s'], n, motion_of(meta['clip'])), dz={k: dz[k] for k in dz.files}, masks=masks)
+                ph=phases(meta, im['step_start_s'], n), dz={k: dz[k] for k in dz.files}, masks=masks)
 
 
 def motion(L, v):
@@ -251,8 +248,8 @@ def values_for(rec, v):
 
 
 def missing_values(recs):
-    """Hand throws of `recs` without measured gap values and without the opt-out, per camera: {clip: [cameras]}."""
-    return {r['clip']: [v for v in VIEWS if values_for(r, v)[0] is None] for r in recs if r['motion'] == 'hand throw' and any(values_for(r, v)[0] is None for v in VIEWS)}
+    """Throws of `recs` without measured gap values and without the opt-out, per camera: {clip: [cameras]}."""
+    return {r['clip']: [v for v in VIEWS if values_for(r, v)[0] is None] for r in recs if any(values_for(r, v)[0] is None for v in VIEWS)}
 
 
 def measure(sets, out):
@@ -262,7 +259,7 @@ def measure(sets, out):
     two_part = the time part and the constant part of the fit, falling back to time when the constant is under twice its standard error). A run's few throws give a noisy value (the fit's standard errors are listed);
     the clip set's pooled value is the steadier one where its runs share one camera setting."""
     from clips import all_clips
-    recs = [r for r in all_clips(sets) if r['motion'] == 'hand throw' and clip_file(path(r['folder']), 'record').exists()]
+    recs = [r for r in all_clips(sets) if clip_file(path(r['folder']), 'record').exists()]
     per_clip, rows_of, loaded, group = {}, {}, {}, {}
     for r in recs:
         L = load(path(r['folder']))
@@ -342,8 +339,8 @@ def measure(sets, out):
 
 
 def correct_clip(rec, cache=None):
-    """correct stage, one clip: prepare/depth_lag.npz (see the module docstring); returns its correction record. A clip that is not a hand
-    throw, or whose values entry is the opt-out `recorded`, keeps its recorded depth (no row changed, said so in the record)."""
+    """correct stage, one clip: prepare/depth_lag.npz (see the module docstring); returns its correction record. A clip whose values entry is
+    the opt-out `recorded` keeps its recorded depth (no row changed, said so in the record)."""
     import zlib
     o = path(rec['folder'])
     L = load(o)
@@ -353,10 +350,6 @@ def correct_clip(rec, cache=None):
     for v in VIEWS:
         val, src = values_for(rec, v)
         changed = np.zeros(L['n'], bool)
-        if rec['motion'] != 'hand throw':
-            out[f'{v}_lag_changed'] = changed
-            note[v] = dict(values=None, note=f"{rec['motion']}: the gap is measured on hand throws only; recorded depth kept")
-            continue
         if val is None:
             raise SystemExit(f"{rec['clip']} {v}: no measured gap in depth_lag.values (see depth_lag.correct)")
         if val == RECORDED:
@@ -420,7 +413,7 @@ def correct(set_name, only=None):
     recs = [r for r in clip_index(set_name) if (not only or r['clip'] in only) and clip_file(path(r['folder']), 'record').exists()]
     missing = missing_values(recs)
     if missing:
-        raise SystemExit(f"correct: {len(missing)} hand throw(s) of {set_name} have no measured depth-colour gap in depth_lag.values "
+        raise SystemExit(f"correct: {len(missing)} throw(s) of {set_name} have no measured depth-colour gap in depth_lag.values "
                          f"({', '.join(f'{c} ({'/'.join(v)})' for c, v in list(missing.items())[:5])}{', ...' if len(missing) > 5 else ''}).\n"
                          f"  Measure it:  .venv/bin/python -P scripts/pipeline.py lag --sets {set_name}   and paste the printed values under depth_lag: values:\n"
                          f"  or opt out:  depth_lag: values: {{{set_name}: recorded}}   (the recorded depth is kept; poses then sit behind the moving box)")
@@ -451,10 +444,10 @@ def silhouette(T, K, ext, x0=0, y0=0, zoom=1.0):
 
 
 def check_images(o):
-    """The check images of the correction for one clip (module docstring), both cameras; returns the files written. Poses are drawn when
-    poses/<view>.npz (yellow, recorded depth) and poses/<view>_lag.npz (magenta, corrected depth) exist."""
+    """The check images of the correction for one clip (module docstring), both cameras; returns the files written. The registered object is
+    drawn once the poses exist."""
     import cv2
-    from clips import DEPTH_CHECK_MM, drawn_rows, motion_of
+    from clips import DEPTH_CHECK_MM
     from poses import plane_heights, table_plane
     from series import phases
     o = Path(o)
@@ -462,18 +455,18 @@ def check_images(o):
     im, dz0 = dict(np.load(clip_file(o, 'images'))), np.load(clip_file(o, 'depth'))
     dz1 = np.load(clip_file(o, 'depth_lag')) if clip_file(o, 'depth_lag').exists() else None
     n, scale, font = len(im['rows']), float(dz0['scale_m_per_unit']), cv2.FONT_HERSHEY_SIMPLEX
-    ph = phases(meta, im['step_start_s'], n, motion_of(meta['clip']))
+    ph = phases(meta, im['step_start_s'], n)
     ext = np.array(meta.get('dimensions_m') or CFG['assets']['mesh_extents_m']) / 2
     lo, hi = DEPTH_CHECK_MM
     height_colour = lambda h_mm: cv2.applyColorMap(np.uint8(np.clip((h_mm - lo) / (hi - lo), 0, 1) * 255), cv2.COLORMAP_TURBO)
-    YEL, MAG, GRN = (0, 255, 255), (255, 0, 255), (0, 255, 0)
+    MAG, GRN = (255, 0, 255), (0, 255, 0)
     files = []
     for v in VIEWS:
         K, W = np.array(meta['cameras'][v]['K'], float), np.array(meta['cameras'][v]['W'], float)
         masks = np.unpackbits(np.load(clip_file(o, 'masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640).astype(bool)
         d0 = dz0[v].astype(np.float32) * scale
         d1 = dz1[v].astype(np.float32) * scale if dz1 is not None else None
-        P = {name: np.load(clip_file(o, key, v))['poses_cam'] for name, key in (('recorded', 'poses'), ('corrected', 'poses_lag')) if clip_file(o, key, v).exists()}
+        P = np.load(clip_file(o, 'poses', v))['poses_cam'] if clip_file(o, 'poses', v).exists() else None
         valid = d0[(d0 > 0.2) & (d0 < 3.0)]
         zlo, zhi = (np.percentile(valid[::97], 2), np.percentile(valid[::97], 98)) if valid.size > 1000 else (0.5, 1.5)
         def depth_panel(z):   # the depth at half size, near = light (VIRIDIS over the clip's own 2-98 % depth range), no depth = black
@@ -483,7 +476,7 @@ def check_images(o):
             return img
         label = lambda img, s: (cv2.putText(img, s, (5, 15), font, 0.45, (0, 0, 0), 3), cv2.putText(img, s, (5, 15), font, 0.45, (255, 255, 255), 1))
         rows = []   # the stage sheet: full frames at half size
-        for i in drawn_rows(n):
+        for i in range(n):
             col = cv2.resize(im[v][i], (320, 240), interpolation=cv2.INTER_AREA)
             a = col.copy()
             cv2.polylines(a, [(c_ * 0.5).astype(np.int32) for c_ in cv2.findContours(masks[i].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]], True, GRN, 1)
@@ -493,11 +486,10 @@ def check_images(o):
             c = depth_panel(d1[i]) if d1 is not None else np.full((240, 320, 3), 90, np.uint8)
             label(c, 'corrected depth' if d1 is not None else 'no corrected depth (correct not run)')
             e = col.copy()
-            for name, colr in (('recorded', YEL), ('corrected', MAG)):
-                hl = silhouette(P[name][i], K, ext, zoom=0.5) if name in P else None
-                if hl is not None:
-                    cv2.polylines(e, [hl], True, colr, 1, cv2.LINE_AA)
-            label(e, 'poses: yellow recorded, magenta corrected' if P else 'poses: not estimated yet')
+            hl = silhouette(P[i], K, ext, zoom=0.5) if P is not None else None
+            if hl is not None:
+                cv2.polylines(e, [hl], True, MAG, 1, cv2.LINE_AA)
+            label(e, 'registered object' if P is not None else 'poses: not estimated yet')
             sep = np.full((240, 3, 3), 255, np.uint8)
             rows += [np.concatenate([a, sep, b, sep, c, sep, e], 1), np.full((3, 4 * 320 + 9, 3), 255, np.uint8)]
         files.append(write_image(clip_file(o, 'stage_check', v, make=True), np.concatenate(rows, 0)))
@@ -522,11 +514,9 @@ def check_images(o):
                     img = np.full(gv.shape + (3,), 90, np.uint8)
                 img = cv2.resize(img, None, fx=S, fy=S, interpolation=cv2.INTER_NEAREST)
                 cv2.polylines(img, [(c_ * S + S // 2).astype(np.int32) for c_ in cv2.findContours(masks[i][y0:y1 + 1, x0:x1 + 1].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]], True, GRN, 1)
-                for name, colr in (('recorded', YEL), ('corrected', MAG)):
-                    if name in P and kind != ('corrected depth' if name == 'recorded' else 'recorded depth'):
-                        hl = silhouette(P[name][i], K, ext, x0, y0, S)
-                        if hl is not None:
-                            cv2.polylines(img, [hl], True, colr, 1, cv2.LINE_AA)
+                hl = silhouette(P[i], K, ext, x0, y0, S) if P is not None and kind != 'recorded depth' else None
+                if hl is not None:
+                    cv2.polylines(img, [hl], True, MAG, 1, cv2.LINE_AA)
                 label(img, f'{i}: row {int(im["rows"][i])} ({ph[i]}) {kind}' if kind == 'colour' else kind)
                 panels += [img, np.full((img.shape[0], 4, 3), 255, np.uint8)]
             tiles.append(np.concatenate(panels[:-1], 1))
@@ -534,7 +524,7 @@ def check_images(o):
         head = np.full((44, w, 3), 255, np.uint8)
         cv2.putText(head, f'{o.name}, {v} camera: colour | recorded depth | corrected depth as height above the table ({lo:g}..{hi:g} mm, TURBO; grey = no depth); mask outline green;',
                     (6, 18), font, 0.45, (0, 0, 0), 1)
-        cv2.putText(head, 'pose from the recorded depth yellow, from the corrected depth magenta (the depth under the box should move onto the mask)', (6, 36), font, 0.45, (0, 0, 0), 1)
+        cv2.putText(head, 'registered object magenta (the depth under the box should move onto the mask)', (6, 36), font, 0.45, (0, 0, 0), 1)
         tiles = [np.pad(t, ((0, 0), (0, w - t.shape[1]), (0, 0)), constant_values=255) for t in tiles]
         files.append(write_image(clip_file(o, 'lag_check', v, make=True), np.concatenate([head] + tiles, 0) if tiles else head))
     return files
