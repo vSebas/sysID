@@ -411,15 +411,30 @@ def correction_checks(clips, corrected, planes):
 
 
 def stored_shifts(dd, clips):
-    """Calibrations of the analysed clips without a shift from the analysed hand throws (a set whose recordings carry none, the tray clips) take
-    theirs from the depth_correction.json named by analysis.depth_correction_from (read only); dd records which came from there (shifts_from)."""
+    """Clips recorded on a day without analysed hand throws of their calibration (the tray clips: their calibration is shared with collection229,
+    recorded four days later, and a camera's depth error drifts from day to day) take the shifts of their calibration from the depth_correction.json
+    named by analysis.depth_correction_from (read only, measured on the hand throws of their own days). dd records them (stored_shifts, both
+    cameras: a tray plane needs no pose of its camera) and lists them in shifts_from; a calibration without analysed hand throws at all also gets
+    them into shifts_mm. clip_shifts() applies them per clip."""
     f = CFG['analysis'].get('depth_correction_from')
-    need = {((C['cal'] or '')[:8], v) for C in clips for v in VIEWS} - set(dd['shifts_mm'])   # both cameras: a tray plane needs no pose of its camera
-    if not f or not need:
+    days = {(r['date'], r['calibration'], r['camera']) for r in dd['by_day_camera']}
+    other_day = {((C['cal'] or '')[:8], v) for C in clips for v in VIEWS if (C['rec']['date'], (C['cal'] or '')[:8], v) not in days}
+    if not f or not other_day:
         return dd
     stored = {tuple(k.split()): float(v) for k, v in json.loads(path(f).read_text())['model']['shifts_mm'].items()}
-    add = {k: stored[k] for k in sorted(need) if k in stored}
-    return dict(dd, shifts_mm={**dd['shifts_mm'], **add}, shifts_from={rel(path(f)): [f'{c} {v}' for c, v in add]}) if add else dd
+    use = {k: stored[k] for k in sorted(other_day) if k in stored}
+    if not use:
+        return dd
+    missing = {k: v for k, v in use.items() if k not in dd['shifts_mm']}
+    return dict(dd, shifts_mm={**dd['shifts_mm'], **missing}, stored_shifts=use, shifts_from={rel(path(f)): [f'{c} {v}' for c, v in use]})
+
+
+def clip_shifts(C, dd):
+    """The shifts (per calibration and camera) a clip's series use: the analysed hand throws' value, unless the clip was recorded on a day without
+    such throws of its calibration and the stored file has the calibration (stored_shifts): then the stored value."""
+    days = {(r['date'], r['calibration'], r['camera']) for r in dd['by_day_camera']}
+    st = dd.get('stored_shifts', {})
+    return {k: (st[k] if k in st and (C['rec']['date'], k[0], k[1]) not in days else s) for k, s in dd['shifts_mm'].items()}
 
 
 def tray_planes(C, shifts):
@@ -491,7 +506,7 @@ def analyse_checks(clips, dd, checks):
                          ', '.join(f'{v} {x:.1f} mm' if x is not None else f'{v} no accepted rest row' if v in posed else f'{v} not posed' for v, x in hh.items()),
                          f'{lo:g}-{hi:g} mm per camera' + ('' if C['obj']['name'] == 'box' else f" (the {C['obj']['name']}'s resting half height, a priori +- 5 mm)"),
                          look + ' and depth_correction.json (rest_height)', clip, x=hh))
-        cor = correct_depth(C, dd['shifts_mm'], write=False)
+        cor = correct_depth(C, clip_shifts(C, dd), write=False)
         d = [np.linalg.norm(cor['left'][0][k][:3, 3] - cor['right'][0][k][:3, 3]) * 1000 for k in range(C['n'])
              if ph[k] == 'rest' and cor['left'][1][k] and cor['right'][1][k]] if {'left', 'right'} <= set(cor) else []
         out.append(check('left/right distance at rest after the depth correction', not d or np.median(d) <= K['lr_distance_rest_mm'],
@@ -529,11 +544,11 @@ def analyse_all(records, write=True):
         if write:
             save_resolved(C)
     dd = stored_shifts(depth_diagnosis(clips), clips)
-    corrected = {C['rec']['clip']: correct_depth(C, dd['shifts_mm'], write=write) for C in clips}
+    corrected = {C['rec']['clip']: correct_depth(C, clip_shifts(C, dd), write=write) for C in clips}
     if write:
         for C in clips:
             if C['rec']['motion'] != 'hand throw' and any(clip_file(C['o'], 'tray_masks', v).exists() for v in VIEWS):
-                C['tray_planes'] = tray_planes(C, dd['shifts_mm'])
+                C['tray_planes'] = tray_planes(C, clip_shifts(C, dd))
     hand = [C for C in clips if C['rec']['motion'] == 'hand throw']
     return clips, dd, correction_checks(hand, corrected, dd['planes'])
 
@@ -541,6 +556,7 @@ def analyse_all(records, write=True):
 def depth_record(dd, checks):
     """depth_correction.json: the correction (one range shift per camera and calibration) and what it changes."""
     return dict(model=dict(kind='constant range shift along the line of sight', shifts_mm={f'{c} {v}': s for (c, v), s in sorted(dd['shifts_mm'].items())},
-                           **({'shifts_from': dd['shifts_from']} if dd.get('shifts_from') else {})),
+                           **({'stored_shifts_for_clips_of_other_days': {f'{c} {v}': s for (c, v), s in sorted(dd['stored_shifts'].items())}, 'shifts_from': dd['shifts_from']}
+                              if dd.get('stored_shifts') else {})),
                 inputs=dict(depth=CLIP_FILES['depth_lag'], poses=CLIP_FILES['poses'], depth_lag_values=CFG['depth_lag'].get('values')),
                 by_day_camera=dd['by_day_camera'], planes=dd['planes'], **checks)

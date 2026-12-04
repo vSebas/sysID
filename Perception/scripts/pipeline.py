@@ -117,7 +117,7 @@ def main():
         if a.plot:
             import reports
             for C in clips_:
-                print('time series drawn in', rel(reports.analysis_plot(C, dd['shifts_mm'])), flush=True)
+                print('time series drawn in', rel(reports.analysis_plot(C, series.clip_shifts(C, dd))), flush=True)
                 if 'tray_planes' in C:
                     print('tray drawn in', rel(reports.tray_check(C)), flush=True)
         print_checks('analyse', series.analyse_checks(clips_, dd, checks))

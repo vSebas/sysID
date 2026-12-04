@@ -195,8 +195,9 @@ friction:                           # the object on the table from hand throws (
   second_pass: [collection231/run1, collection231/run2, collection231/run3, collection231/run4, collection231/run5, collection229/run10, collection229/run11,
                 collection229/run12, collection229/run13, collection229/run14, collection232/run18]
   # The observations and the fit (every plan writes them into plan.json `options`).
-  observation: position_only        # position_only = the rotation weight of the fit is switched off (1e6 rad): the pose's rotation is its noisier part, every fit since
-                                    # collection231 used this; position_and_rotation = the registered rotation is fitted too (weight model.observation_weights.rotation_rad)
+  observation: position_and_rotation   # the default: the registered rotation is fitted too (weight model.observation_weights.rotation_rad); position_only switches the
+                                    # rotation weight off (1e6 rad): it was used for the week-8 version-1 numbers and lowers nothing but the rotation match. A cylinder
+                                    # (the can) is always fitted on positions only: its spin about the axis is not observable; the plan says so.
   positions: depth                  # depth = the pose's own position; surface = the line of sight through the pose-centre pixel cut with the plane at the throw's
                                     # resting height; two_view = both cameras' lines of sight crossed, the other camera's track interpolated in time (rows without
                                     # both cameras keep the surface position and are counted). The two depth-free methods are checks; the orientation always comes
@@ -216,7 +217,7 @@ friction:                           # the object on the table from hand throws (
     friction: {bounds: [0.05, 1.0], initial: 0.4}
     initial_state: {position_m: 0.02, rotation_rad: 0.2, linear_velocity_m_s: 1.0, angular_velocity_rad_s: 12.0}
     observation_weights: {position_m: 0.005, rotation_rad: 0.05}   # each position / rotation error is divided by these before squaring; with observation position_only
-                                    # the rotation weight is replaced by 1e6 rad (not fitted)
+                                    # (and for a cylinder) the rotation weight is replaced by 1e6 rad (not fitted)
     prior_std: 0.08                 # start spread of the per-throw states (fraction of the bound width), the same for EKI and CEM
     methods:                        # the optimizer recipes (read by ../SysID/scripts/optimizers.py)
       eki: {strict_budget: true, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}

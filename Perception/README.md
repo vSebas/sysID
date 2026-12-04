@@ -18,10 +18,11 @@ own, and the pose's own position is used. Two corrections are always on:
   100 Hz flash, both cameras), so a box in the lower part of the image is seen later than the frame's time stamp says. Each pose's time is
   shifted by the row the box is on.
 
-Every fit is made twice, from the left camera and from the right camera, and the two frictions are compared. By default a fit matches
-positions only (`friction.observation: position_only`: the rotation is registered but not fitted); `position_and_rotation` fits the registered
-rotation too. The box on the dustpan tray (held by the robot or by hand) has its own path: tray pose, slip onsets and free slides
-(`friction --steps trays`, see "Tray clips").
+Every fit is made twice, from the left camera and from the right camera, and the two frictions are compared. A fit matches positions and
+orientation (`friction.observation: position_and_rotation`, the default); `position_only` switches the rotation off: it was used for the week-8
+version-1 numbers and lowers nothing but the rotation match. The can (a cylinder) is always fitted on positions only, whatever the setting, since
+its spin about the axis cannot be observed; the plan says so. The box on the dustpan tray (held by the robot or by hand) has its own path: tray
+pose, slip onsets and free slides (`friction --steps trays`, see "Tray clips").
 
 Conventions: world = robot base (z up), metres; times in seconds since the first trajectory row (step_start) of a recording; FoundationPose poses
 are object-in-own-camera, mapped with `input.json` cameras[view].W (base_from_camera); exposure settings are in 100 us units and are not stored in
@@ -52,12 +53,14 @@ the recordings (capture-settings file). Stored poses are never changed: the anal
 | `data/`, `checkpoints/`, `external/`, `.venv/`, `results/` | Recordings (read-only), weights, vendored repos, environment, outputs. Git-ignored. |
 
 Recordings live in `data/<collectionNNN>/<run>/` (metadata.yml with the camera calibration, trajectory.hdf5 with the time stamps, the two colour
-videos and depth arrays). The clip sets of the config: `collection232_run16` (box on the white sheet, 20 throws; friction 0.364 left / 0.357
-right, stop prediction 2.2-2.3 %), `collection232_run18` (the can on the same sheet, 12 throws; friction 0.318 / 0.321 with the cylinder body,
-stop prediction 2.5-2.8 %), `collection231` (tablecloth, four throw directions, 64 throws), `collection229` (tablecloth, five depth-sensor
-settings, 33 throws) and `trays` (the box on the dustpan tray, robot-held and hand-held, 20 clips of collections 226-228, left camera). The
-earlier hand throws under `results/clips/collection226_228` and `collection221_223` hold poses registered on the recorded depth, which this
-pipeline reads for tray clips only (see History).
+videos and depth arrays). The clip sets of the config: `collection232_run16` (box on the white paper, 20 throws; friction 0.356 left / 0.350
+right from 19 / 18 usable throws, stop prediction 2.3 %), `collection232_run18` (the can on the same paper, 12 throws; friction 0.3185 / 0.3213
+with the cylinder body, stop prediction 2.5-2.8 %), `collection231` (tablecloth, four throw directions, 64 throws), `collection229` (tablecloth,
+five depth-sensor settings, 33 throws) and `trays` (the box on the dustpan tray, robot-held and hand-held, 20 clips of collections 226-228, left
+camera). The earlier hand throws under `results/clips/collection226_228` and `collection221_223` hold poses registered on the recorded depth,
+which this pipeline reads for tray clips only (see History). The depth correction is pooled per calibration over the clips analysed together:
+`collection232_run16` and `collection232_run18` share one calibration, so their series (and the run-16 friction) depend on whether both sets are
+analysed, as the default `analyse` does.
 
 ## From a new recording to friction, stop prediction and mid-slide test
 
@@ -86,8 +89,12 @@ started when needed and stopped again if the stage started them.
 .venv/bin/python -P scripts/pipeline.py report friction --friction results/friction_collection233 --analysis results/analysis_collection233 --out results/friction_collection233
 ```
 
-`prepare`, `correct` and `poses` take `--clips a,b` to work on some clips of the set only. Where the results land (`--out` folders; without
-`--out` the stored folders of `paths` are REPLACED):
+`prepare`, `correct` and `poses` take `--clips a,b` to work on some clips of the set only. The friction stage fits one object per folder. The
+stored default results (2026-12-04, positions and orientation) cover the white paper and one tablecloth recording: `results/friction` holds the
+EKI fits of `collection232_run16` (the first pass) and `collection231` run 1, both cameras, with their stop prediction and mid-slide test (the
+plan was made with `--sets collection232_run16,collection231` and `second_pass` restricted to run 1; the config's other runs and the CEM fits
+were not run), and `results/friction_can` holds the can (`--sets collection232_run18 --out results/friction_can`, EKI and CEM). Where the
+results land (`--out` folders; without `--out` the stored folders of `paths` are REPLACED):
 
 - the friction: `<friction folder>/fits/<fit>/<optimizer>/summary.json` (`friction`), one `<fit>` per entry of the plan (`first_pass` for the
   pooled recordings, `second_<entry>` per second-pass entry, `<fit>_right` for the right camera), `plan.json` (every throw, usable or why not,
@@ -109,7 +116,7 @@ started when needed and stopped again if the stage started them.
 | `lag` | The depth-colour gap per run and camera from the set's hand throws: on fast slide rows the depth's box is located against the colour mask (both cut by the plane 13 mm above the table); the lag is the offset along the motion over the speed. Prints the `depth_lag.values` block (per clip set and per run) and writes `lag_<sets>.json`. | prepared clips |
 | `correct` | The gap-corrected depth `prepare/depth_lag.npz` of the hand throws: on flight and slide rows the depth around the box is moved by the box's image displacement over the lag (optionally the camera's next depth frame first), each moved value scaled so that its point keeps its height above the table. Also the two check images. Stops with the lag command when a throw has no measured values and no opt-out. Tray clips keep their recorded depth (named, not changed). | `depth_lag.values` |
 | `poses` | FoundationPose register per row and camera on the corrected depth into `poses/<view>_lag.npz` (resumes a stopped run); a tray clip registers on its recorded depth into `poses/<view>.npz`. Refreshes the check images with the poses drawn. | GPU container |
-| `analyse` | Phases from the review labels, plausibility (below the table, position jumps), symmetry resolution, local velocity fits, the per-camera depth correction (each pose moved toward its camera by the median table range error of the raw depth against the calibrated board plane; calibrations without analysed hand throws take their shift from `analysis.depth_correction_from`), the resolved and corrected series into `analysis/`; for tray clips also the tray floor plane per row and camera. | poses |
+| `analyse` | Phases from the review labels, plausibility (below the table, position jumps), symmetry resolution, local velocity fits, the per-camera depth correction (each pose moved toward its camera by the median table range error of the raw depth against the calibrated board plane, measured on the analysed hand throws of the same calibration; a clip of a day without such throws, the tray clips, takes the stored value of `analysis.depth_correction_from`), the resolved and corrected series into `analysis/`; for tray clips also the tray floor plane per row and camera. | poses |
 | `friction` | plan: observation files (table frame per calibration, every usable throw's window from the first slide frame to 0.3 s into the rest), the fit plan and one EKI and one CEM config per fit and camera. fit: the fits in the SIMPLE container (the plan's and the staged tray fits). predict: the stop prediction, the mid-slide test, the per-throw figures. trays (not by default): the box on the tray, see "Tray clips". | analysed series, container `sia-simple` |
 | `report` | `pose`: pose quality of the analysed series. `friction`: the fits, predictions and throws of a friction folder. `tray`: the tray clips of a friction folder. | the stored files |
 
@@ -127,9 +134,9 @@ started when needed and stopped again if the stage started them.
 - Data: one camera's depth-corrected, symmetry-resolved series (`corr_left` for `<fit>`, `corr_right` for `<fit>_right`), each pose at its
   row-time-shifted capture time, accepted rows only, from the first slide row with a local-fit velocity to 0.3 s (`rest_kept_s`) after the
   last slide row. Throws that tumble, rock, bounce, keep fewer than 4 accepted slide rows or start slower than 0.1 m/s are left out.
-- Match: each position error is divided by 5 mm before it is squared and summed. With `friction.observation: position_only` (the default) the
-  rotation is not fitted (its weight is switched off in the fit config): the registered rotation is the noisier part of the pose and would pull
-  the fit. With `position_and_rotation` each rotation error is divided by 0.05 rad as well (the setting of the fits before collection231).
+- Match: each position error is divided by 5 mm and each rotation error by 0.05 rad before they are squared and summed
+  (`friction.observation: position_and_rotation`, the default). With `position_only` the rotation weight is switched off in the fit config
+  (the week-8 version-1 numbers); it lowers nothing but the rotation match. A cylinder is always matched on positions only.
 - EKI and CEM use the general recipe in `friction.model.methods`; ensemble/population size and evaluation budget follow a rule on the number
   of unknowns, and both start with the spread `prior_std` (0.08). The code does not tune them on these throws; the agreement of EKI and CEM
   is the check. Every fit config carries seed 0, so a fit repeats exactly.
@@ -146,8 +153,9 @@ check block of the stage; `fits/series/<throw>_<fit>_<camera>.png` shows each th
 - **Stop prediction**: start at the first slide frame with that frame's position and orientation; the speed along the slide from a least-squares
   fit over the first `forecast.start_frames` frames (5) assuming constant deceleration with the other throws' friction; the speed across the
   slide from a line through those frames; one simulation to the stop. Error = the simulated stop minus the observed rest along the slide, in %
-  of the slide distance (+ = too far). Five start frames: 2.2-2.3 % mean |error| on the white sheet (three frames gave 4.4-4.7 %; the measured
-  local-fit velocity or a finite difference read a decelerating box too slow). On the tablecloth 4-5 %.
+  of the slide distance (+ = too far). Five start frames: 2.3 % mean |error| on the white paper, both cameras (three frames give 4.5 %; the
+  measured local-fit velocity or a finite difference read a decelerating box too slow). On the tablecloth 1-6 % per run, one run 10 %
+  (collection231 run 4, right camera).
 - **Mid-slide test**: the split is the frame nearest to half the slide distance (at least the third frame); position and orientation are that
   frame's; the speed comes from a fit over frames 0 to the split only (the same constant-deceleration rule); one simulation to the stop. Scored
   on the frames after the split (path rms) and at the stop (% of the remaining distance). It shows whether the first half of a slide predicts
@@ -185,11 +193,12 @@ each with the number it comes from.
 | friction | fit error per throw; EKI and CEM agreeing in friction and in final cost; fitted friction against the closed-form deceleration estimate (a tray fit against the model-free kinetic friction of its slide); left and right camera frictions agreeing; box inside the image on the fit window; the largest row-time shift; the stop prediction's mean error; the mid-slide test's mean error; with `positions: two_view`, the rows that fell back to the surface position |
 | friction trays | per tray clip the share of accepted box samples on the tray floor and inside the tray; robot-held clips: the left camera's tray tilt against the robot, the tray staying put in the gripper; per slip onset the width of its bracket |
 
-With `friction.observation: position_only` the rotation part of "fit error per throw" is expected to WARN: the rotation is not fitted.
+With `friction.observation: position_only`, and for the can, the rotation part of "fit error per throw" is expected to WARN: the rotation is
+not fitted.
 
 ## Settings that are checks or alternatives, not defaults
 
-`friction.observation: position_and_rotation` fits the registered rotation as well (the default `position_only` does not). `friction.positions`:
+`friction.observation: position_only` switches the rotation off (the default `position_and_rotation` fits it). `friction.positions`:
 `surface` (the pose's line of sight cut with the plane at the throw's resting height) and `two_view` (both cameras' lines of sight crossed) are
 depth-free positions; they were the comparison that showed what the depth costs and stay as checks (`plan.json` records the per-throw height
 shift they need). `depth_lag.values: {<set>: recorded}` is the explicit opt-out of the gap correction for a set without a measurement (the
@@ -203,7 +212,8 @@ Tray clips (name starting with `tray`, robot-held, or `dust`, held by hand; clip
 prompt a `tray` entry (its own SAM2 box / clicks, see `scripts/clips.py`). `prepare` then also segments the tray (`prepare/tray_masks_{view}.npz`).
 A tray clip is not gap-corrected (the gap is measured on the fast slides of hand throws; a tray moves slowly): `correct` leaves it alone, `poses`
 registers on its recorded depth into `poses/{view}.npz`, and `analyse` reads those poses, takes the depth shift of its calibration from
-`analysis.depth_correction_from` (`results/inputs/depth_correction_week7.json`, measured on the week-7 hand throws) and fits the tray floor per
+`analysis.depth_correction_from` (`results/inputs/depth_correction_week7.json`, measured on the week-7 hand throws of the same days; the
+calibration is shared with collection229, recorded four days later, and the depth error drifts from day to day) and fits the tray floor per
 row and camera to the depth inside the tray mask (`analysis/tray_{view}.npz`). `friction --steps trays` puts the box in the tray frame
 (robot-held: robot pose and one fixed gripper-to-tray transform from the box resting at the clip start; held by hand: both cameras' floor
 planes) and finds slip onsets, free slides and impacts (`trays.json`, `analysis/tray.npz`, `analysis/tray_series.png`); it stages a moving-plane
@@ -262,5 +272,8 @@ back to the recorded depth for hand throws (`depth_lag.enabled`) and the reuse o
 the held-out throws and the landing filter (`friction.holdouts`, `friction.landing`), and `overview --window / --gaps / --gap-ms / --period`.
 The tray path (tray clips, `friction --steps trays`, the moving plane of the simulator, `report tray`) and `friction.observation` with both
 values were kept; the tray clips moved from the tray test into `results/clips/trays` and stay the only clips registered on the recorded depth.
+Later that day the default became `position_and_rotation` (the week-8 version-1 numbers, 0.364 / 0.357 on the white paper, were positions
+only) and the stored default outputs were regenerated with it for collection232 run 16, collection231 run 1 and the can (EKI; the other
+runs and the CEM fits were not run).
 The one-off experiments behind every number here are in `results/tests/` (index: `results/tests/INDEX.txt`); the collection216-era code was
 removed on 2026-11-20 (commit 405bef8) and its results are under `results/_excluded/`.

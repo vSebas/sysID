@@ -35,8 +35,8 @@ def positions_mode():
 
 
 def options():
-    """The settings of the observations and the fit, for the record in plan.json (friction.observation: position_only = the rotation weight is
-    switched off, the default; position_and_rotation = the registered rotation is fitted too, weight model.observation_weights.rotation_rad)."""
+    """The settings of the observations and the fit, for the record in plan.json (friction.observation: position_and_rotation = the registered
+    rotation is fitted too, weight model.observation_weights.rotation_rad, the default; position_only = the rotation weight is switched off)."""
     return dict(positions=positions_mode(), observation=F['observation'], row_time_ms_per_row=F['row_time_ms_per_row'], row_time_reference_row=F['row_time_reference_row'],
                 start_frames=start_frames())
 
@@ -362,10 +362,10 @@ def write_npz(p, rows, obj):
 
 def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, obj, support=None, min_rows=None, workers=None):
     """One video_sysid config: model settings from configs/pipeline.yaml friction.model, the body of the object obj, paths relative to the
-    config file. friction.observation position_only switches the rotation weight off (1e6 rad: the registered rotation is the noisier part of
-    the pose); position_and_rotation fits it with model.observation_weights.rotation_rad. A cylinder (the can) is always fitted on positions
-    (its orientation is written upright). support = the moving-plane support of a tray fit (tray_stage); min_rows / workers override the model's
-    row minimum and friction.workers."""
+    config file. friction.observation position_and_rotation (the default) fits the registered rotation with model.observation_weights.rotation_rad;
+    position_only switches the rotation weight off (1e6 rad). A cylinder (the can) is always fitted on positions only, whatever the setting:
+    its spin about the axis is not observable and its orientation is written upright. support = the moving-plane support of a tray fit
+    (tray_stage); min_rows / workers override the model's row minimum and friction.workers."""
     import yaml
     if F['observation'] not in ('position_only', 'position_and_rotation'):
         raise SystemExit(f"friction.observation must be position_only or position_and_rotation, not {F['observation']!r}")
@@ -418,6 +418,8 @@ def plan(clips, out):
         if us:
             p['second_pass'][g] = us
     meta['plan'], meta['configs'] = p, {}
+    cylinder = bool(sim_body(obj)[1])
+    observation = 'position_only (cylinder: the spin about the axis is not observable)' if cylinder else F['observation']
     for opt in ('eki', 'cem'):
         jobs = [('first_pass', p['first_pass']['train'])] + [('second_' + g.replace('/', '_'), cl) for g, cl in p['second_pass'].items()]
         for name, names in jobs:
@@ -433,7 +435,10 @@ def plan(clips, out):
                 size = ens if opt == 'eki' else pop
                 c = out / 'configs' / f'{fit}_{opt}.yaml'
                 fit_config(c, out / 'observations' / f'hand_throws_{variant}.npz', out / 'fits' / fit / opt, ths, opt, size, budget, obj)
-                meta['configs'][f'{fit}_{opt}'] = dict(config=rel(c), throws=len(ths), parameters=dim, population=size, budget=budget, variant=variant)
+                meta['configs'][f'{fit}_{opt}'] = dict(config=rel(c), throws=len(ths), parameters=dim, population=size, budget=budget, variant=variant, observation=observation)
+    if cylinder and meta['configs']:
+        print(f"NOTE {obj['name']}: a cylinder, fitted on positions only whatever friction.observation says (its spin about the axis is not observable): "
+              f"{', '.join(sorted({k.rsplit('_', 1)[0] for k in meta['configs']}))}", flush=True)
     meta['options'] = options()
     write_json(out / 'plan.json', meta)
     return meta
