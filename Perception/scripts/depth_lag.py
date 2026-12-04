@@ -118,7 +118,7 @@ def load(o):
     n = len(im['rows'])
     masks = {v: np.unpackbits(np.load(clip_file(o, 'masks', v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640).astype(bool) for v in VIEWS}
     return dict(o=o, meta=meta, rows=im['rows'], times={'left': im['times'], 'right': im['right_capture_s']}, n=n,
-                ph=phases(meta, im['step_start_s'], n), dz={k: dz[k] for k in dz.files}, masks=masks)
+                ph=phases(meta, im['step_start_s'], n, 'hand throw'), dz={k: dz[k] for k in dz.files}, masks=masks)
 
 
 def motion(L, v):
@@ -248,8 +248,8 @@ def values_for(rec, v):
 
 
 def missing_values(recs):
-    """Throws of `recs` without measured gap values and without the opt-out, per camera: {clip: [cameras]}."""
-    return {r['clip']: [v for v in VIEWS if values_for(r, v)[0] is None] for r in recs if any(values_for(r, v)[0] is None for v in VIEWS)}
+    """Hand throws of `recs` without measured gap values and without the opt-out, per camera: {clip: [cameras]}."""
+    return {r['clip']: [v for v in VIEWS if values_for(r, v)[0] is None] for r in recs if r['motion'] == 'hand throw' and any(values_for(r, v)[0] is None for v in VIEWS)}
 
 
 def measure(sets, out):
@@ -259,7 +259,7 @@ def measure(sets, out):
     two_part = the time part and the constant part of the fit, falling back to time when the constant is under twice its standard error). A run's few throws give a noisy value (the fit's standard errors are listed);
     the clip set's pooled value is the steadier one where its runs share one camera setting."""
     from clips import all_clips
-    recs = [r for r in all_clips(sets) if clip_file(path(r['folder']), 'record').exists()]
+    recs = [r for r in all_clips(sets) if r['motion'] == 'hand throw' and clip_file(path(r['folder']), 'record').exists()]
     per_clip, rows_of, loaded, group = {}, {}, {}, {}
     for r in recs:
         L = load(path(r['folder']))
@@ -407,10 +407,15 @@ def correct_clip(rec, cache=None):
 
 
 def correct(set_name, only=None):
-    """correct stage: prepare/depth_lag.npz and the check images for every prepared clip of a clip set (or only the named clips). Stops before
-    writing anything when a hand throw has no measured gap values and no opt-out."""
+    """correct stage: prepare/depth_lag.npz and the check images for every prepared hand throw of a clip set (or only the named clips). Stops
+    before writing anything when a hand throw has no measured gap values and no opt-out. A tray clip keeps its recorded depth (the gap is
+    measured on the fast slides of hand throws; the poses of a tray clip register on prepare/depth.npz, common.TRAY_KEYS) and is only named."""
     from clips import clip_index
     recs = [r for r in clip_index(set_name) if (not only or r['clip'] in only) and clip_file(path(r['folder']), 'record').exists()]
+    trays = [r['clip'] for r in recs if r['motion'] != 'hand throw']
+    if trays:
+        print(f"{len(trays)} tray clip(s) keep their recorded depth (no gap correction on a tray): {', '.join(trays[:4])}{', ...' if len(trays) > 4 else ''}", flush=True)
+    recs = [r for r in recs if r['motion'] == 'hand throw']
     missing = missing_values(recs)
     if missing:
         raise SystemExit(f"correct: {len(missing)} throw(s) of {set_name} have no measured depth-colour gap in depth_lag.values "

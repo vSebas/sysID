@@ -3,6 +3,8 @@ row's SAM2 mask and the gap-corrected depth (prepare/depth_lag.npz), the texture
 symmetry. Outputs per clip and camera in the clip folder's poses/ (layout: common.CLIP_FILES): poses/<view>_lag.npz (rows, times, poses_cam =
 camera_from_object 4x4 in metres, completed, selected, per_frame_s, errors, config, mode) and poses/<view>_lag.json, a progress report. A
 rerun resumes: rows already completed are kept when the recorded config (mesh content, inputs digest, rows) matches, otherwise the job stops.
+A tray clip (common.is_tray) has no gap correction: it registers on the recorded depth into poses/<view>.npz (common.TRAY_KEYS).
+Also the tray floor plane of one depth image (tray_plane), used by the analysis of tray clips.
 
 Container side (inside sia-foundationpose, from its working folder /perception = Perception/):
   python -u scripts/poses.py run --mesh assets/libero_butter_s0.01/libero_butter_visual.obj CLIP_DIR [CLIP_DIR ...]
@@ -11,7 +13,7 @@ Host side: estimate() runs that command under the GPU lock with an in-container 
 import hashlib, json, os, subprocess, sys, time
 from pathlib import Path
 import numpy as np
-from common import CFG, CLIP_FILES, ROOT, VIEWS, clip_file, path, rel, write_image   # also inside the container (Python 3.8)
+from common import CFG, CLIP_FILES, ROOT, VIEWS, clip_file, is_tray, path, rel, write_image   # also inside the container (Python 3.8)
 
 
 def save_atomic(path, write):
@@ -54,7 +56,9 @@ def view_inputs(clip, view, mesh_path, mesh_sha1, asset):
         digest.update(np.ascontiguousarray(a).tobytes())
     config = dict(run=clip.name, view=view, model='foundationpose', mode='register', frame_stride=1, limit=None, rows=len(rows),
                   mesh=os.path.relpath(mesh_path, ROOT), mesh_sha1=mesh_sha1, depth_scale_m_per_unit=depth_scale,
-                  input_sha1=digest.hexdigest(), asset_files=asset, symmetry='identity', label=mesh_path.stem, depth=CLIP_FILES['depth_lag'])
+                  input_sha1=digest.hexdigest(), asset_files=asset, symmetry='identity', label=mesh_path.stem)
+    if not is_tray(clip):   # the gap-corrected depth is recorded; a tray clip registers on the recorded depth, as its stored outputs did (resumable)
+        config['depth'] = CLIP_FILES['depth_lag']
     return dict(rows=rows, times=times, K=K, W=np.asarray(meta['cameras'][view]['W'], dtype=float), images=images, masks=masks, depths=depths,
                 depth_ok=depth_ok, depth_scale=depth_scale), json.loads(json.dumps(config))
 
@@ -85,6 +89,73 @@ def table_plane(masks, depths, K, W):
         sel = np.abs(res) < max(3 * sigma, 0.003)
     nrm = np.array([-c[0], -c[1], 1.0]) / np.linalg.norm([-c[0], -c[1], 1.0])
     return dict(normal=nrm.tolist(), d_m=float(c[2] * nrm[2]), sigma_mm=round(float(sigma * nrm[2]) * 1000, 2), table_points=int(len(X)), inliers=int(sel.sum()))
+
+
+def tray_plane(tray_mask, box_mask, depth, K, W, shift_mm, P, seed=0, pixels=False):
+    """The tray floor in one depth image (base frame W), from the depth inside the tray mask: pixels of the tray mask eroded by P['erode_px'],
+    away from the box mask (dilated by P['box_margin_px']), every P['pixel_step'] px; each point moved toward the camera by shift_mm (the same
+    range shift as the box, series.shift_positions). RANSAC (P['ransac_iterations'] planes through three points, normal within
+    P['max_tilt_deg'] of base z, so a wall or the handle cannot win while the floor is tilted less than that) then three trimmed least-squares
+    refits (|residual| < max(3 sigma, P['inlier_mm'])). The footprint: the rays of every pixel of the tray and box masks cut with that plane, its
+    centroid, long axis (in-plane principal axis, pointing to the handle side: the side with the longer tail, third moment) and extent (2nd and
+    98th percentile along base x projected on the floor and across it). Returns dict (normal (z up), d_m with normal . x = d_m, points, inliers, sigma_mm, centroid,
+    axis, axis_ratio, extent; with pixels=True also the pixels used and their inlier flags) or dict(points) when fewer than P['min_points']
+    points or inliers."""
+    import cv2
+    k = P['pixel_step']
+    t = cv2.erode(tray_mask.astype(np.uint8), np.ones((2 * P['erode_px'] + 1,) * 2, np.uint8)).astype(bool)
+    t &= ~cv2.dilate(box_mask.astype(np.uint8), np.ones((2 * P['box_margin_px'] + 1,) * 2, np.uint8)).astype(bool)
+    vv, uu = np.nonzero(t[::k, ::k])
+    vv, uu = vv * k, uu * k
+    z = depth[vv, uu]
+    vv, uu, z = vv[z > 0], uu[z > 0], z[z > 0]
+    if len(z) < P['min_points']:
+        return dict(points=int(len(z)))
+    ray = np.linalg.inv(K) @ np.stack([uu, vv, np.ones(len(uu))])
+    X = (W[:3, :3] @ (ray * z)).T + W[:3, 3]
+    u = X - W[:3, 3]
+    X = X - shift_mm / 1000 * u / np.linalg.norm(u, axis=1, keepdims=True)
+    rng, best, cos_max = np.random.default_rng(seed), None, np.cos(np.radians(P['max_tilt_deg']))
+    for _ in range(P['ransac_iterations']):
+        a, b, c = X[rng.choice(len(X), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 1e-9:
+            continue
+        n = n / np.linalg.norm(n) * np.sign(n[2] or 1)
+        if n[2] < cos_max:
+            continue
+        inl = np.abs((X - a) @ n) < P['inlier_mm'] / 1000
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < P['min_points']:
+        return dict(points=int(len(X)))
+    sel = best
+    for _ in range(3):
+        c = X[sel].mean(0)
+        n = np.linalg.svd(X[sel] - c, full_matrices=False)[2][-1]
+        n = n * np.sign(n[2])
+        r = (X - c) @ n
+        sigma = 1.4826 * np.median(np.abs(r[sel]))
+        sel = np.abs(r) < max(3 * sigma, P['inlier_mm'] / 1000)
+    out = dict(normal=n, d_m=float(n @ c), points=int(len(X)), inliers=int(sel.sum()), sigma_mm=float(sigma * 1000))
+    if pixels:   # for the check image: the pixels used and which of them lie on the floor
+        out['pixels'] = (uu, vv, sel)
+    fv, fu = np.nonzero((tray_mask | box_mask)[::2, ::2])   # footprint: every pixel of both masks (2 px steps) cut with the plane
+    ray = W[:3, :3] @ (np.linalg.inv(K) @ np.stack([fu * 2, fv * 2, np.ones(len(fu))]))
+    s = (out['d_m'] - n @ W[:3, 3]) / (n @ ray)
+    F = (W[:3, 3][:, None] + ray * s).T[s > 0]
+    if len(F) >= P['min_points']:
+        m = F.mean(0)
+        w, V = np.linalg.eigh(np.cov((F - m).T))
+        axis = V[:, -1] - (V[:, -1] @ n) * n
+        axis /= np.linalg.norm(axis)
+        axis *= np.sign(np.mean(((F - m) @ axis) ** 3)) or 1
+        xw = np.array([1., 0, 0]) - n[0] * n   # extent along base x on the floor and across it (the camera tray frame's axes)
+        xw /= np.linalg.norm(xw)
+        a, b = (F - m) @ xw, (F - m) @ np.cross(n, xw)
+        out.update(centroid=m, axis=axis, axis_ratio=float(np.sqrt(w[-1] / max(w[-2], 1e-12))),
+                   extent=np.percentile(np.c_[a, b], [2, 98], axis=0).T.ravel())   # [x_lo, x_hi, y_lo, y_hi] m
+    return out
 
 
 def plane_heights(depth, K, W, plane, vv, uu):

@@ -47,6 +47,9 @@ clip_sets:
   collection229:                    # tablecloth, box, five depth-sensor settings (runs 10-14, 33 throws)
     selection: results/inputs/collection229.json
     folder: results/clips/collection229
+  trays:                            # the box on the dustpan tray, held by the robot (tray...) and by hand (dust...), collections 226-228 (2026-11-19/20): whole tilting
+    selection: results/inputs/trays.json            # motions, left camera posed. Tray clips keep their recorded depth (no gap correction on a tray) and get their
+    folder: results/clips/trays                     # depth shift from analysis.depth_correction_from
   # The earlier sessions (results/clips/collection226_228, collection221_223; selections in results/inputs) hold poses registered on the recorded
   # depth, which this pipeline no longer reads; to use them add the set here, paste their gap values (git: this file before 2026-12-04) and run
   # correct + poses.
@@ -57,6 +60,7 @@ prepare:
   sam2_checkpoint: checkpoints/sam2.1_hiera_tiny.pt
   sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml   # inside the sam2 package
   sam2_offload_state_from_frames: 32
+  sam2_chunk_frames: 150            # longer clips (the tray clips) are propagated in chunks of this many rows (SAM2 keeps every frame in memory, about 12 MB each)
 
 depth_lag:                          # the depth-colour gap (scripts/depth_lag.py): the depth image shows the box where it was a few ms earlier. `correct` writes
                                     # prepare/depth_lag.npz next to prepare/depth.npz, poses register on it, analyse / friction read those poses. One method for both
@@ -125,8 +129,9 @@ analysis:
   gap_ms: 90                        # capture gap of one camera that splits fit and jump segments
   below_table_mm: 10                # lowest box point more than this under the run's own resting table height = implausible
   jump_base_mm: 15                  # position jump test: tolerance 0.5 a_max dt1 dt2 + this
-  a_max_m_s2: {rest: 0.0, slide: 10.0, flight: 9.81, pre_release: 30.0}
+  a_max_m_s2: {rest: 0.0, slide: 10.0, flight: 9.81, pre_release: 30.0, moving: 20.0}   # moving (tray clips): the box on a moving tray, a priori 2 g
   rot_jump_rest_deg: 10             # rotation jump at rest (both neighbours, after D2 resolution)
+  depth_correction_from: results/inputs/depth_correction_week7.json   # depth shifts of calibrations without analysed hand throws (the tray clips' recordings), read only
   flat_tilt_deg: 2.8647889756541165 # 0.05 rad: "flat" at rest
   velocity_fits: [[5, 2], [3, 1]]   # local polynomial fits [samples, order] on accepted samples, first that fits
   depth_check:                      # table depth vs the calibrated board plane (rest rows, box and > 60 mm off-plane pixels excluded)
@@ -144,6 +149,12 @@ checks:                             # stage checks: OK / WARNING lines at the en
                                     # (plane residual sigma 2.0-3.5 mm, top face of a resting box 21-28 mm above it)
   table_px_share_rest: {left: 0.16, right: 0.24}   # prepare: rest mask pixels at table depth; p95 per camera (51 clips)
   proposal_track_px: 15             # prepare, proposed entries: largest centroid gap between the masks and the proposal's backward SAM2 track; a priori (about a third of the box)
+  tray_mask_area_ratio: 1.25        # prepare, tray clips: largest tray-mask area ratio of neighbouring rows; a priori 2026-11-22 (no stored tray masks then)
+  tray_plane_rows: 0.9              # analyse, tray clips: share of rows with a tray floor plane per camera; a priori 2026-11-22
+  tray_valid_share: 0.9             # friction trays: share of accepted box samples on the tray floor and inside the tray; a priori
+  tray_tilt_diff_deg: 3.0           # friction trays: median |camera - robot| tray tilt at the best lag, robot-held clips; a priori (tried on tray96_c228r1)
+  tray_in_gripper_deg: 3.0          # friction trays: p90 of the camera floor normal in the gripper frame against the grasp normal; a priori
+  tray_onset_bracket_s: 0.2         # friction trays: width of a slip onset bracket (last sample at rest .. first clearly moving); a priori
   lag_table_share_rise: 0.02        # correct, per camera: the median share of the box mask at table depth on fast slide rows may rise by at most this; a priori
   lag_rows_without_depth: 2         # correct, per clip and camera: flight / slide rows left without depth by the frame shift (shifted frame never saved); a priori
                                     # (collection229 setting A, right +1 frame: 8 rows in 8 throws)
@@ -166,7 +177,10 @@ checks:                             # stage checks: OK / WARNING lines at the en
                                     # white sheet with 5 start frames, 4-5 % on the tablecloth with 3
   mid_slide_pct: 20.0               # friction predict, mid-slide test: mean |error| of the stop in % of the remaining distance; a priori (four throw-cameras gave 0.2-14 %)
 
-friction:                           # the object on the table from hand throws (slide + rest), SIMPLE through scripts/video_sysid.py
+friction:                           # the object on the table from hand throws (slide + rest), SIMPLE through scripts/video_sysid.py; the box on the tray (tray)
+  vertical: board_plane             # gravity: board_plane = perpendicular to the recording's calibration board plane (the table; what the throw fits use), base_z = -z of
+                                    # the robot base. The two differ by 1.28-1.32 deg in all 4 calibrations and no level measurement exists; the tray friction
+                                    # uncertainties carry that angle. The throw fits support board_plane only.
   mass_kg: 0.085                    # user-weighed (kitchen scale, about 0.090 kg then 0.085 kg); mass cancels for Coulomb sliding
   mass_source: user kitchen scale 2026-11-20 (about 0.090 kg, about 0.085 kg after some rice grains fell out)
   cylinder_mass_kg: 0.1             # the can (not weighed; a flat slide does not depend on it)
@@ -180,7 +194,9 @@ friction:                           # the object on the table from hand throws (
   first_pass: {'8 ms / gain 80': [collection232/run16]}
   second_pass: [collection231/run1, collection231/run2, collection231/run3, collection231/run4, collection231/run5, collection229/run10, collection229/run11,
                 collection229/run12, collection229/run13, collection229/run14, collection232/run18]
-  # The observations (every plan writes them into plan.json `options`). The fit matches positions only (the rotation weight is 1e6 rad).
+  # The observations and the fit (every plan writes them into plan.json `options`).
+  observation: position_only        # position_only = the rotation weight of the fit is switched off (1e6 rad): the pose's rotation is its noisier part, every fit since
+                                    # collection231 used this; position_and_rotation = the registered rotation is fitted too (weight model.observation_weights.rotation_rad)
   positions: depth                  # depth = the pose's own position; surface = the line of sight through the pose-centre pixel cut with the plane at the throw's
                                     # resting height; two_view = both cameras' lines of sight crossed, the other camera's track interpolated in time (rows without
                                     # both cameras keep the surface position and are counted). The two depth-free methods are checks; the orientation always comes
@@ -199,8 +215,41 @@ friction:                           # the object on the table from hand throws (
     min_rows_per_throw: 4
     friction: {bounds: [0.05, 1.0], initial: 0.4}
     initial_state: {position_m: 0.02, rotation_rad: 0.2, linear_velocity_m_s: 1.0, angular_velocity_rad_s: 12.0}
-    observation_weights: {position_m: 0.005}   # each position error is divided by this before squaring; the rotation weight is fixed at 1e6 rad (not fitted)
+    observation_weights: {position_m: 0.005, rotation_rad: 0.05}   # each position / rotation error is divided by these before squaring; with observation position_only
+                                    # the rotation weight is replaced by 1e6 rad (not fitted)
     prior_std: 0.08                 # start spread of the per-throw states (fraction of the bound width), the same for EKI and CEM
     methods:                        # the optimizer recipes (read by ../SysID/scripts/optimizers.py)
       eki: {strict_budget: true, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}
       cem: {strict_budget: true, cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}}
+  tray:                             # box on the tray (robot-held or by hand): tray pose, slip onsets, free slides (friction.tray_clip); moving-plane fits of robot-held slides
+    min_slide_samples: 6
+    smoothing: {window: 9, order: 3}
+    pad_s: 0.6
+    ensemble_size: 48
+    population_size: 64
+    budget: 2048
+    workers: 4
+    floor_mm: 15                    # box sample on the tray floor: its lowest point within this of the floor plane
+    inside_margin_mm: 10            # box centre inside the camera footprint of the tray, with this margin
+    still_m_s: 0.02                 # relative speed below: still
+    moving_m_s: 0.05                # relative speed above: moving
+    rest_s: 0.3                     # slip onset: a rest is this long ...
+    still_mm: 2.5                   # ... with every sample within this of its median
+    noise_mm: 2                     # least distance from the rest position that counts as beyond the rest scatter
+    onset_mm: 3                     # the box has clearly left once it is this much beyond the scatter
+    direction_mm: 20                # slide direction: from the rest position to the first sample this far away
+    impact_dv_m_s: 0.1              # impact: velocity change between neighbouring samples beyond gravity and friction (mu <= 1) by more than this
+    contact_mm: 5                   # contact: a motion that ends within this (along its direction) of the edge of the region the box ever reached on the tray
+    min_free_samples: 5             # free slide: at least this many samples ...
+    min_free_mm: 8                  # ... and this long (a slide from rest is cut at its speed peak, often 10-20 mm after the onset)
+    straight_mm: 4                  # ... and straight: RMS distance from the line through its ends at most this
+    downhill_max_deg: 30            # slip onset usable for mu_s: slide direction within this of the downhill direction ...
+    tilt_agree_deg: 5               # ... and the box's own tilt within this of the tray tilt (also for free slides) ...
+    accel_max_m_s2: 2               # ... and the tray (robot-held) accelerating less than this at the box ...
+    held_tol_deg: 1.0               # ... and the tilt rising through the bracket, its middle not more than this below a tilt the box already held at rest in the clip
+    max_lag_s: 0.2                  # camera against robot tilt: lags searched
+    axis_ratio_min: 1.1             # camera tray: a footprint rounder than this (long / across axis) gives no footprint axis (compared with the robot only)
+    robot_clock_ms: 50              # robot tilt timing error when no camera comparison gives one
+    tilt_sigma_deg: 1.0             # tilt accuracy when no measurement gives one
+    plane: {pixel_step: 2, erode_px: 4, box_margin_px: 6, min_points: 150, ransac_iterations: 200, max_tilt_deg: 60, inlier_mm: 2.5}   # tray floor from the depth inside the
+                                    # tray mask (poses.tray_plane): erode the mask, keep away from the box, RANSAC with the normal within max_tilt_deg of base z, refit

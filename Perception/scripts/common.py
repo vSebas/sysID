@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]          # Perception/
 VIEWS = ('left', 'right')
 D2 = [np.diag(d).astype(float) for d in ([1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1])]
 D2_NAMES = ['identity', 'rot180_x', 'rot180_y', 'rot180_z']
+MOTION = {'hand': 'hand throw', 'tray': 'robot tray', 'dust': 'hand-held dustpan'}   # clip-name prefix -> what moves the box (motion_of)
 
 
 # Clip folder layout, the one place that names the files of a clip (relative to <clip>/, {view} = left | right). The record input.json stays at
@@ -23,21 +24,45 @@ CLIP_FILES = dict(
     images='prepare/images.npz',               # rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right (BGR)
     depth='prepare/depth.npz',                 # recorded aligned depth of the same rows, validity flags (the input of correct)
     depth_lag='prepare/depth_lag.npz',         # the gap-corrected depth (correct), the input of poses; never written over depth.npz
-    masks='prepare/masks_{view}.npz',          # SAM2 masks, packed bits
+    masks='prepare/masks_{view}.npz',          # SAM2 masks of the box, packed bits
+    tray_masks='prepare/tray_masks_{view}.npz',   # tray clips (a tray prompt in the selection entry): SAM2 masks of the tray, packed bits
     mask_check='prepare/mask_check.jpg',
     depth_check='prepare/depth_check.jpg',     # the recorded depth under the masks as height above the clip's own table plane
     stage_check='prepare/stage_check_{view}.jpg',   # correct: full frames, colour + mask | recorded depth | corrected depth | the registered object
     lag_check='prepare/lag_check_{view}.jpg',  # correct: flight and slide rows zoomed, depth as height above the table, recorded | corrected
     poses='poses/{view}_lag.npz',              # FoundationPose register per row on the gap-corrected depth (the _lag suffix says so): poses_cam, completed, errors, config
     poses_log='poses/{view}_lag.json',         # progress report of the same run
+    poses_recorded='poses/{view}.npz',         # tray clips: the same registration on the recorded depth (TRAY_KEYS: a tray clip has no gap correction)
+    poses_recorded_log='poses/{view}.json',
     pose_check='poses/pose_check.jpg',
     resolved='analysis/{view}_resolved.npz',   # world-frame series, D2 symmetry resolved, plausibility labels
     corrected='analysis/{view}_corrected.npz', # the resolved series with the per-camera depth correction (what friction reads)
-    analysis_check='analysis/analysis_check.png')
+    analysis_check='analysis/analysis_check.png',
+    tray_planes='analysis/tray_{view}.npz',    # tray clips: the tray floor plane per row from that camera's depth inside the tray mask (analyse)
+    tray_check='analysis/tray_check.jpg',      # the tray and box masks and the fitted floor over the frames (analyse --plot)
+    tray='analysis/tray.npz',                  # tray clips: tray pose, box in the tray frame, slips, impacts, path-edge stops (friction --steps trays)
+    tray_plot='analysis/tray_series.png')
+# A tray clip keeps its recorded depth (the depth-colour gap is measured on the fast slides of hand throws; a tray moves slowly) and its poses
+# are registered on it: for a tray clip these keys resolve to the recorded files.
+TRAY_KEYS = dict(depth_lag='depth', poses='poses_recorded', poses_log='poses_recorded_log')
+
+
+def motion_of(clip):
+    """What moves the box in a clip, from the start of its folder name (MOTION: hand..., tray..., dust...); None for another prefix."""
+    name = Path(clip).name
+    return next((m for k, m in MOTION.items() if name.startswith(k)), None)
+
+
+def is_tray(clip):
+    """A tray clip: the box on the robot-held tray (tray...) or on the hand-held dustpan (dust...)."""
+    return motion_of(clip) in ('robot tray', 'hand-held dustpan')
 
 
 def clip_file(clip, key, view=None, make=False):
-    """Path of one file of a clip folder (CLIP_FILES[key], {view} filled in); make=True creates its stage subfolder, for writing."""
+    """Path of one file of a clip folder (CLIP_FILES[key], {view} filled in; a tray clip's depth_lag / poses / poses_log are its recorded files,
+    TRAY_KEYS); make=True creates its stage subfolder, for writing."""
+    if key in TRAY_KEYS and is_tray(clip):
+        key = TRAY_KEYS[key]
     f = Path(clip) / CLIP_FILES[key].format(view=view)
     if make:
         f.parent.mkdir(parents=True, exist_ok=True)

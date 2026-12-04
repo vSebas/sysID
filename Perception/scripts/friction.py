@@ -1,27 +1,31 @@
 """Friction of the thrown object from the analysed clip series: observation files and fit configs for scripts/video_sysid.py, the fits (EKI and
 CEM) in the SIMPLE container, the predictions (stop prediction and mid-slide test, container side too) and a simulator-free deceleration check
-per throw.
+per throw; and the box on the tray (held by the robot or by hand): tray pose, slip onsets (static friction), free slides (kinetic friction) and
+the moving-plane fit inputs of the robot-held slides.
 
 Frames and units: world = robot base (z up), metres, seconds. Table frame (one per calibration): z = normal of the calibrated board plane, x = world
 x projected on that plane, origin chosen so that resting object centres sit at half the real thickness of the resting face (box: 13 mm). Throw
 observations are the depth-corrected, symmetry-resolved series of one camera, each pose at its row-time-shifted capture time: variant corr_left
-(the left camera) and corr_right (the right camera); every fit is made for both, the right camera's as <fit>_right.
+(the left camera) and corr_right (the right camera); every fit is made for both, the right camera's as <fit>_right. Tray frame: floor plane under
+the box; robot-held from the box resting on the tray at the clip start, moved with the recorded end-effector pose; held by hand from the cameras'
+floor planes (tray_clip).
 
 Outputs in one folder (pipeline.py friction --out DIR, under Perception/ so the container sees it): observations/hand_throws_<variant>.npz,
 plan.json, configs/<fit>_<optimizer>.yaml, fits/<fit>/<optimizer>/ (video_sysid summary.json, fit.npz, per-throw files),
 fits/predictions.json + predictions_<fit>_<variant>.npz (stop prediction, mid-slide test) and fits/series/<throw>_<fit>_<variant>.png
-(reports.prediction_series).
+(reports.prediction_series); trays.json, tray_fit/<slide>.npz + staged.json + tray_fit/<slide>/<optimizer>/ (friction --steps trays).
 """
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
 import numpy as np
-from common import CFG, CLIP_FILES, ROOT, VIEWS, path, rel, write_json, clip_file, object_of
+from common import CFG, CLIP_FILES, ROOT, VIEWS, path, rel, summary, write_json, clip_file, object_of
 
 F = CFG['friction']
 G = F['model']['gravity_m_s2']
 R_STOP_M = 0.003   # stopped = every later sample within 3 mm (horizontal) of the final position; the same rule for measured and simulated series
 VARIANTS = {'corr_left': 'first_pass', 'corr_right': 'first_pass_right'}   # series variant (camera) -> name of its first-pass fit
 BORDER_PX = 2   # a row counts as "on the image border" when the projected object comes within this of the edge
+REAL = np.array(CFG['assets']['box_dimensions_m'])   # the butter box (the tray clips)
 
 
 def positions_mode():
@@ -31,8 +35,9 @@ def positions_mode():
 
 
 def options():
-    """The settings of the observations, for the record in plan.json."""
-    return dict(positions=positions_mode(), row_time_ms_per_row=F['row_time_ms_per_row'], row_time_reference_row=F['row_time_reference_row'],
+    """The settings of the observations and the fit, for the record in plan.json (friction.observation: position_only = the rotation weight is
+    switched off, the default; position_and_rotation = the registered rotation is fitted too, weight model.observation_weights.rotation_rad)."""
+    return dict(positions=positions_mode(), observation=F['observation'], row_time_ms_per_row=F['row_time_ms_per_row'], row_time_reference_row=F['row_time_reference_row'],
                 start_frames=start_frames())
 
 
@@ -248,6 +253,8 @@ def build(variant, clips):
     can) is written upright (identity orientation, no spin): its registered orientation about the axis is not an observation the fit uses."""
     from scipy.spatial.transform import Rotation
     from series import board_plane, segments, velocity
+    if F['vertical'] != 'board_plane':   # the SIMPLE table model has gravity along -z of the table frame (the board plane)
+        raise SystemExit(f"friction.vertical {F['vertical']!r}: the throw fits support board_plane only (gravity perpendicular to the table)")
     obj = run_object(clips)
     dims, cylinder = np.array(obj['dimensions_m'], float), bool(sim_body(obj)[1])
     planes, data = {}, {}
@@ -353,24 +360,34 @@ def write_npz(p, rows, obj):
                         support_kind=np.array('static_table'))
 
 
-def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, obj):
+def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, obj, support=None, min_rows=None, workers=None):
     """One video_sysid config: model settings from configs/pipeline.yaml friction.model, the body of the object obj, paths relative to the
-    config file. The fit matches positions only: the rotation weight is 1e6 rad (the registered rotation is the noisier part of the pose)."""
+    config file. friction.observation position_only switches the rotation weight off (1e6 rad: the registered rotation is the noisier part of
+    the pose); position_and_rotation fits it with model.observation_weights.rotation_rad. A cylinder (the can) is always fitted on positions
+    (its orientation is written upright). support = the moving-plane support of a tray fit (tray_stage); min_rows / workers override the model's
+    row minimum and friction.workers."""
     import yaml
+    if F['observation'] not in ('position_only', 'position_and_rotation'):
+        raise SystemExit(f"friction.observation must be position_only or position_and_rotation, not {F['observation']!r}")
     m = F['model']
     relto = lambda q: os.path.relpath(q, cfg_path.parent)
     opt = dict(optimizer=optimizer, max_evaluations=int(budget), seed=0, **{optimizer: {('ensemble_size' if optimizer == 'eki' else 'population_size'): int(size),
                                                                                             'initial_std': m['prior_std']}})
     dims, shape = sim_body(obj)
+    ow = dict(m['observation_weights'])
+    if F['observation'] == 'position_only' or shape:
+        ow['rotation_rad'] = 1e6
     body = dict(dimensions_m=dims, mass_kg=F['mass_kg'], mass_status='user_weighed', mass_source=F['mass_source'], com='uniform_density_geometric_center')
     if shape:
         body.update(shape=shape, mass_kg=F['cylinder_mass_kg'], mass_status='assumed', mass_source='not weighed; a flat slide does not depend on it')
     cfg = dict(observations=relto(npz), output=relto(out), sysid_scripts=relto(path(CFG['paths']['sysid_scripts'])),
                throws={th['clip']: dict(index=int(th['index']), frames=[int(th['window_rows'][0]), int(th['window_rows'][1]) + 1]) for th in throws},
-               min_rows_per_throw=m['min_rows_per_throw'], box=body,
+               min_rows_per_throw=min_rows or m['min_rows_per_throw'], box=body,
                gravity_m_s2=m['gravity_m_s2'], dt=m['dt'], contact_penetration_tolerance_m=m['contact_penetration_tolerance_m'], friction=m['friction'],
-               initial_state=m['initial_state'], observation_weights=dict(position_m=m['observation_weights']['position_m'], rotation_rad=1e6), optimizer=opt,
-               parallel=dict(workers=int(F['workers'])), methods=m['methods'])
+               initial_state=m['initial_state'], observation_weights=dict(position_m=ow['position_m'], rotation_rad=ow['rotation_rad']), optimizer=opt,
+               parallel=dict(workers=int(workers or F['workers'])), methods=m['methods'])
+    if support:
+        cfg['support'] = support
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
 
@@ -447,9 +464,12 @@ def in_simple(cmd, timeout):
 
 
 def fit_names(out):
-    """The fits of a friction folder: the configs plan.json lists; stale configs left in configs/ by an earlier plan are never fitted."""
+    """The fits of a friction folder: the configs plan.json lists (throws) and the tray configs the current staged.json staged (with their
+    sha1); stale configs left in configs/ by an earlier plan or staging are never fitted."""
     out = Path(out)
-    return list(json.loads((out / 'plan.json').read_text())['configs']) if (out / 'plan.json').exists() else []
+    plan_ = json.loads((out / 'plan.json').read_text()) if (out / 'plan.json').exists() else {}
+    staged = json.loads((out / 'tray_fit' / 'staged.json').read_text()) if (out / 'tray_fit' / 'staged.json').exists() else []
+    return list(plan_.get('configs', {})) + [r['configs'][o] for r in staged if r.get('status') == 'staged' and 'sha1' in r for o in ('eki', 'cem')]
 
 
 def sha1_of(*files):
@@ -461,13 +481,13 @@ def sha1_of(*files):
 
 def run_fits(out, names):
     """Fit every named config (configs/<name>.yaml) with video_sysid.py fit, one after the other; after each, fitted_on.json in its output
-    folder records the sha1 of the config and its observation file at fit time. A name that is not one of fit_names (a config no current plan
-    produced) is refused."""
+    folder records the sha1 of the config and its observation file at fit time (reports pair a tray fit with its slide by it). A name that is
+    not one of fit_names (a config no current plan or staging produced) is refused."""
     import yaml
     allowed = set(fit_names(out))
     for n in names:
         if n not in allowed:
-            print('SKIP', n, '(not a config of the current plan.json: stale)', flush=True)
+            print('SKIP', n, '(not a config of the current plan.json or tray staging: stale)', flush=True)
             continue
         c = Path(out) / 'configs' / (n + '.yaml')
         cfg = yaml.safe_load(c.read_text())
@@ -480,13 +500,14 @@ def run_fits(out, names):
 
 
 def fit_checks(out):
-    """Friction checks of every fit in DIR/fits (thresholds: checks in the config; a WARNING when there was no fit to check): each throw's fit
-    error (position and rotation RMS; the rotation is not fitted, so it warns); EKI against CEM on the same throws, both the friction and the
-    final cost (both report the best candidate of the same whitened cost, so the clearly higher cost is a search that did not get as far, and
-    its result is the one to distrust); each fit's friction against the plain deceleration estimate of its throws (median decel_mu of
-    plan.json: constant deceleration fitted to the measured positions, no simulator); the left against the right camera; the object inside the
-    image on the fit window; two_view rows that fell back to the surface position; the largest row-time shift; and from the predictions the
-    leave-one-out stop error and the mid-slide stop error."""
+    """Friction checks of every fit in DIR/fits and of every staged tray fit fitted on its staged files (thresholds: checks in the config; a
+    WARNING when there was no fit to check): each throw's fit error (position and rotation RMS; with friction.observation position_only the
+    rotation is not fitted, so it warns); EKI against CEM on the same throws, both the friction and the final cost (both report the best
+    candidate of the same whitened cost, so the clearly higher cost is a search that did not get as far, and its result is the one to distrust);
+    each fit's friction against the plain deceleration estimate of its throws (median decel_mu of plan.json: constant deceleration fitted to
+    the measured positions, no simulator; a tray fit against the model-free mu_k of its slide in trays.json); the left against the right
+    camera; the object inside the image on the fit window; two_view rows that fell back to the surface position; the largest row-time shift;
+    and from the predictions the leave-one-out stop error and the mid-slide stop error."""
     from common import check
     K, out = CFG['checks'], Path(out)
     plan = json.loads((out / 'plan.json').read_text()) if (out / 'plan.json').exists() else {}
@@ -494,7 +515,16 @@ def fit_checks(out):
     for f in sorted((out / 'fits').glob('*/*/summary.json')):
         fits.setdefault(f.parent.parent.name, {})[f.parent.name] = json.loads(f.read_text())
         where[f.parent.parent.name] = f.parent.parent
-    res = [] if fits else [check('fits checked', False, f'no fit summary in {rel(out / "fits")}', 'at least one fit', rel(out), None, 'fits')]
+    staged = json.loads((out / 'tray_fit' / 'staged.json').read_text()) if (out / 'tray_fit' / 'staged.json').exists() else []
+    trays = json.loads((out / 'trays.json').read_text()) if (out / 'trays.json').exists() else {}
+    free, plain = {(o['clip'], j): fs.get('mu_k') for o in trays.get('clips', []) for j, fs in enumerate(o.get('free_slides', []))}, {}
+    for r in staged:   # the tray fits of the current staging, each only if fitted on the staged files
+        for opt in ('eki', 'cem'):
+            s = tray_fit_summary(out, r, opt) if r.get('status') == 'staged' and 'sha1' in r else None
+            if s:
+                fits.setdefault(r['name'], {})[opt] = s
+                where[r['name']], plain[r['name']] = out / 'tray_fit' / r['name'], free.get((r['clip'], r['slide']))
+    res = [] if fits else [check('fits checked', False, f'no fit summary in {rel(out / "fits")} or for the staged tray fits', 'at least one fit', rel(out), None, 'fits')]
     for name, by in fits.items():
         for opt, s in sorted(by.items()):
             rms = {t['name']: (t['rms_position_m'] * 1000, t['rms_rotation_deg']) for t in s['throws']}
@@ -517,6 +547,13 @@ def fit_checks(out):
                              f"within {K['eki_cem_cost_ratio']:g}x of each other; both report the best candidate of the same cost", rel(where[name]), name, 'fits',
                              x=round(ratio, 3)))
         for opt, s in sorted(by.items()):
+            if name in plain:   # a tray fit: the model-free mu_k of the same slide
+                md = plain[name]
+                res.append(check('fitted friction against the plain deceleration estimate', md is None or abs(s['friction'] - md) <= K['fit_vs_deceleration'],
+                                 f"fit {s['friction']:.3f}, model-free mu_k of the slide {md:.3f}" if md is not None else 'not checked (no model-free mu_k)',
+                                 f"at most {K['fit_vs_deceleration']:g} apart", f"{rel(out / 'trays.json')} (mu_k per free slide) and {rel(where[name] / opt)}",
+                                 f'{name}/{opt}', 'fits', x=None if md is None else round(s['friction'] - md, 4)))
+                continue
             th = {t['clip']: t for t in plan['variants'][plan['configs'][f'{name}_{opt}']['variant']]['throws']} if f'{name}_{opt}' in plan.get('configs', {}) else {}
             dec = [th[t['name']]['decel_mu'] for t in s['throws'] if th.get(t['name'], {}).get('decel_mu') is not None]
             md = float(np.median(dec)) if dec else None
@@ -775,6 +812,595 @@ def predict(out):
         res[key] = r_
     write_json(out / 'fits' / 'predictions.json', res)
 
+
+# --------------------------------------------------------------------------------------------------------------------- the box on the tray
+TRAY = F['tray']
+
+
+def vertical(source):
+    """Up in the base frame for one recording (friction.vertical): the board-plane normal of its calibration (board_plane) or base z
+    (base_z); and the angle between the two, the ambiguity carried by the tray friction uncertainties until a level measurement exists."""
+    from series import board_plane
+    if F['vertical'] not in ('board_plane', 'base_z'):
+        raise SystemExit(f"friction.vertical must be board_plane or base_z, not {F['vertical']!r}")
+    nb = np.asarray(board_plane(path(CFG['paths']['data']) / source)['normal'], float)
+    return (nb if F['vertical'] == 'board_plane' else np.array([0., 0., 1.])), float(np.degrees(np.arccos(np.clip(nb[2], -1, 1))))
+
+
+def ee_at(source, t):
+    """base_from_ee of the recorded robot state (obs/ee_matrix, libfranka O_T_EE from the measured joint positions) at the camera capture times:
+    robot hardware clock mapped to the host clock by a linear fit to robot_read_time, zero = the first trajectory row's step_start. Position
+    linear, rotation slerp; also the gripper state, the clock fit (residuals of robot_read_time: the host reads each robot state after a
+    varying delay, so the fit sits that much late of the earliest reads) and the gripper rotation at the first gripped row."""
+    import h5py
+    from scipy.spatial.transform import Rotation, Slerp
+    with h5py.File(path(CFG['paths']['data']) / source / 'trajectory.hdf5', 'r') as f:
+        ss, rr, thw = f['timestamps/step_start'][:], f['timestamps/robot_read_time'][:], f['timestamps/robot_hw_seconds'][:]
+        E, grasp = f['obs/ee_matrix'][:].reshape(-1, 4, 4), f['obs/gripper_is_grasped'][:].astype(float)
+    keep = np.r_[True, np.diff(thw) > 0]
+    c = np.polyfit(thw[keep], rr[keep], 1)
+    te, Ek, gk = np.polyval(c, thw[keep]) - ss[0], E[keep], grasp[keep]
+    res = (rr[keep] - np.polyval(c, thw[keep])) * 1000
+    tq = np.clip(t, te[0], te[-1])
+    T = np.tile(np.eye(4), (len(t), 1, 1))
+    T[:, :3, :3] = Slerp(te, Rotation.from_matrix(Ek[:, :3, :3]))(tq).as_matrix()
+    T[:, :3, 3] = np.column_stack([np.interp(tq, te, Ek[:, i, 3]) for i in range(3)])
+    held = np.flatnonzero(gk > 0.5)
+    return T, dict(grasp=np.interp(tq, te, gk), clock_jitter_ms=round(float(np.abs(res).max()), 2), in_log=(t >= te[0]) & (t <= te[-1]),
+                   clock_residual_ms={q: round(float(np.percentile(res, p)), 1) for q, p in (('p2', 2), ('p50', 50), ('p98', 98))},
+                   gripped_s=[round(float(te[held[0]]), 3), round(float(te[held[-1]]), 3)] if len(held) else None,
+                   R_grasp=Ek[held[0], :3, :3] if len(held) else None)
+
+
+def frames_from(n, x, o):
+    """base_from_tray (k,4,4): z = floor normal n, x = in-plane axis x, origin o."""
+    T = np.tile(np.eye(4), (len(n), 1, 1))
+    T[:, :3, 0], T[:, :3, 1], T[:, :3, 2], T[:, :3, 3] = x, np.cross(n, x), n, o
+    return T
+
+
+def tilt_of(n, up):
+    """Angle (deg) between floor normals n (k,3) and up."""
+    return np.degrees(np.arccos(np.clip(np.asarray(n) @ up, -1, 1)))
+
+
+def robot_tray(C, t, Pw, acc):
+    """Robot-held tray: base_from_tray(t) = base_from_ee(t) @ ee_from_tray, one fixed ee_from_tray per clip from the box resting on the tray
+    at the clip start (the first 5 accepted samples with the gripper closed): floor normal = the resting box's face normal (its axis closest to
+    the grasp normal), in the gripper frame; x = the gripper x axis on the floor; origin = the floor under the box centre, half the real box
+    thickness below it. The grasp normal (the recording's calibration board plane, i.e. the tray lying flat on the table when the gripper
+    closes, in the gripper frame at the first gripped row) is kept for comparison: on clips that start seconds after the grasp both cameras
+    put the floor 4-13 deg from it (the tray turns in the gripper while it is moved), so the resting box is the reference."""
+    from series import board_plane
+    Tee, info = ee_at(C['run'], t)
+    ks = np.flatnonzero(acc & info['in_log'] & (info['grasp'] > 0.5))[:5]
+    if info['R_grasp'] is None or len(ks) < 5:
+        return None
+    ng = info['R_grasp'].T @ board_plane(path(CFG['paths']['data']) / C['run'])['normal']
+    rel_ = np.einsum('nji,nj->ni', Tee[:, :3, :3], Pw[:, :3, 3] - Tee[:, :3, 3])
+    Rrel = np.einsum('nji,njk->nik', Tee[:, :3, :3], Pw[:, :3, :3])
+    ax = int(np.median([np.abs(Rrel[k].T @ ng).argmax() for k in ks]))
+    n = np.mean([Rrel[k][:, ax] * np.sign(Rrel[k][:, ax] @ ng) for k in ks], 0)
+    n /= np.linalg.norm(n)
+    x = np.array([1., 0, 0]) - n[0] * n
+    x /= np.linalg.norm(x)
+    E = frames_from(n[None], x[None], (rel_[ks].mean(0) - REAL[ax] / 2 * n)[None])[0]
+    return dict(Tee=Tee, ee_from_tray=E, T=np.einsum('nij,jk->nik', Tee, E), info=info, reference_rows=[int(C['rows'][ks[0]]), int(C['rows'][ks[-1]])],
+                grasp_normal_angle_deg=round(float(np.degrees(np.arccos(np.clip(ng @ n, -1, 1)))), 2),
+                reference_spread_mm=round(float(np.linalg.norm(rel_[ks] - rel_[ks].mean(0), axis=1).max() * 1000), 2))
+
+
+def camera_tray(C, view, up):
+    """Tray from one camera's floor planes (CLIP_FILES tray_planes): per row base_from_tray with z = floor normal, x = base x projected on the
+    floor, origin = footprint centroid on the floor; NaN where the row has no plane; the tilt against `up`. The footprint is close to square
+    (the pan is about 21 x 23 cm and the hand or gripper hides part of the handle), so its long axis is often undefined: it is kept only for
+    the comparison with the robot (axis; sign kept continuous; NaN where the footprint is rounder than tray.axis_ratio_min), not for the frame."""
+    z = np.load(clip_file(C['o'], 'tray_planes', view))
+    ok = z['valid']
+    n = z['normal']
+    x = np.array([1., 0, 0]) - n[:, :1] * n
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    T = np.full((C['n'], 4, 4), np.nan)
+    T[ok] = frames_from(n[ok], x[ok], z['centroid'][ok])
+    a, prev = np.where(((z['axis_ratio'] >= TRAY['axis_ratio_min']) & ok)[:, None], z['axis'], np.nan), None
+    for k in np.flatnonzero(np.isfinite(a).all(1)):
+        a[k] *= -1 if prev is not None and a[k] @ prev < 0 else 1
+        prev = a[k]
+    return dict(T=T, ok=ok, axis=a, t=z['capture_s'], extent=z['extent'], tilt=np.where(ok, tilt_of(np.nan_to_num(n), up), np.nan), sigma_mm=z['sigma_mm'],
+                inliers=z['inliers'])
+
+
+def camera_floor(cams):
+    """Tray frame from both cameras (hand-held trays), per row: floor normal = the mean of the two cameras' normals when both have a plane and
+    they agree within tray.tilt_agree_deg, else the plane with more inlier points (its own fit support; the box is not used, so the box-tilt
+    test stays independent), else the one camera with a plane; origin = the left footprint centroid, or the right one moved by the median
+    left - right offset; x = base x on the floor. Returns base_from_tray (n,4,4), rows with a frame, how each row was decided, and the camera
+    tilt accuracy of the clip from the left - right tilt difference over the rows with both planes: its robust spread / sqrt(2) (one camera's
+    share) and half its median (a bias between the two) in quadrature."""
+    N = len(next(iter(cams.values()))['ok'])
+    get = lambda v, f: np.where(cams[v]['ok'][:, None], f(cams[v]), np.nan) if v in cams else np.full((N, 3), np.nan)
+    nL, nR = get('left', lambda c: c['T'][:, :3, 2]), get('right', lambda c: c['T'][:, :3, 2])
+    oL, oR = get('left', lambda c: c['T'][:, :3, 3]), get('right', lambda c: c['T'][:, :3, 3])
+    inl = {v: np.where(cams[v]['ok'], cams[v]['inliers'], -1) if v in cams else np.full(N, -1) for v in VIEWS}
+    okL, okR = np.isfinite(nL).all(1), np.isfinite(nR).all(1)
+    ang = np.degrees(np.arccos(np.clip(np.einsum('ni,ni->n', np.nan_to_num(nL), np.nan_to_num(nR)), -1, 1)))
+    both = okL & okR & (ang <= TRAY['tilt_agree_deg'])
+    pick_left = okL & (~okR | (~both & (inl['left'] >= inl['right'])))
+    n = np.where(both[:, None], nL + nR, np.where(pick_left[:, None], nL, nR))
+    ok = np.isfinite(n).all(1)
+    n[ok] /= np.linalg.norm(n[ok], axis=1, keepdims=True)
+    shift = np.nanmedian(oL - oR, axis=0) if (okL & okR).any() else np.zeros(3)
+    o = np.where(okL[:, None], oL, oR + shift)
+    ok &= np.isfinite(o).all(1)
+    x = np.array([1., 0, 0]) - n[:, :1] * n
+    x[ok] /= np.linalg.norm(x[ok], axis=1, keepdims=True)
+    T = np.full((N, 4, 4), np.nan)
+    T[ok] = frames_from(n[ok], x[ok], o[ok])
+    d = (cams['left']['tilt'] - cams['right']['tilt'])[okL & okR] if {'left', 'right'} <= set(cams) else np.array([])
+    sigma = float(np.hypot(1.4826 * np.median(np.abs(d - np.median(d))) / np.sqrt(2), np.median(d) / 2)) if len(d) >= 5 else None
+    return T, ok, dict(both_cameras=int(both.sum()), left_only=int((ok & ~both & pick_left).sum()), right_only=int((ok & ~both & ~pick_left).sum()),
+                       cameras_disagree=int((okL & okR & ~both).sum()), no_plane=int((~ok).sum()), rows_with_both=int((okL & okR).sum()),
+                       left_minus_right_tilt_deg=dict(median=round(float(np.median(d)), 2), robust_sigma=round(float(1.4826 * np.median(np.abs(d - np.median(d)))), 2))
+                       if len(d) >= 5 else None), sigma
+
+
+def compare_tilt(C, rob, cam, view, up):
+    """Camera against robot tray on a robot-held clip, one camera: tilt against `up` (deg) and floor-normal angle at that camera's capture
+    times; the time lag (robot later by lag) that minimises the RMS tilt difference within +-tray.max_lag_s once the constant bias is removed
+    (identifiable only if the tilt reverses); the footprint axis against the gripper x axis (constant offset removed); and the camera floor
+    normal in the gripper frame against the clip's fixed one from the resting box (does the tray stay put in the gripper)."""
+    ok = cam['ok'] & rob['info']['in_log']
+    if ok.sum() < 10:
+        return dict(view=view, rows=int(ok.sum()), status='not evaluated: fewer than 10 rows with a camera plane')
+    Tee_v, _ = ee_at(C['run'], cam['t'])
+    Tr = np.einsum('nij,jk->nik', Tee_v, rob['ee_from_tray'])
+    grid = np.arange(cam['t'][ok][0] - 0.3, cam['t'][ok][-1] + 0.3, 0.005)
+    Tg, _ = ee_at(C['run'], grid)
+    tilt_g = tilt_of(np.einsum('nij,jk->nik', Tg, rob['ee_from_tray'])[:, :3, 2], up)
+    tilt_r = tilt_of(Tr[:, :3, 2], up)
+    d0 = cam['tilt'][ok] - tilt_r[ok]
+    lags = np.arange(-TRAY['max_lag_s'], TRAY['max_lag_s'] + 1e-9, 0.005)
+    shape = lambda L: (lambda d: d - np.median(d))(cam['tilt'][ok] - np.interp(cam['t'][ok] + L, grid, tilt_g))   # the constant offset is the bias, not a lag
+    rms = [float(np.sqrt(np.mean(shape(L) ** 2))) for L in lags]
+    best = float(lags[int(np.argmin(rms))])
+    d1 = cam['tilt'][ok] - np.interp(cam['t'][ok] + best, grid, tilt_g)
+    turns, ext, upw = 0, tilt_g[0], None   # reversals of the robot tilt by more than 5 deg: on a one-way tilt a lag cannot be told from an offset
+    for x in tilt_g:
+        if upw is None and abs(x - ext) > 5:
+            upw, ext = x > ext, x
+        elif upw is not None and ((x > ext) == upw):
+            ext = x
+        elif upw is not None and abs(x - ext) > 5:
+            turns, upw, ext = turns + 1, not upw, x
+    nang = np.degrees(np.arccos(np.clip(np.einsum('ni,ni->n', cam['T'][ok, :3, 2], Tr[ok, :3, 2]), -1, 1)))
+    ax_ok = np.isfinite(cam['axis'][ok]).all(1)   # footprint axis against the gripper x axis, both on the camera floor
+    nc, ac = cam['T'][ok, :3, 2][ax_ok], cam['axis'][ok][ax_ok]
+    xr = Tr[ok, :3, 0][ax_ok] - np.einsum('ni,ni->n', Tr[ok, :3, 0][ax_ok], nc)[:, None] * nc
+    ang = np.degrees(np.arctan2(np.einsum('ni,ni->n', np.cross(xr, ac), nc), np.einsum('ni,ni->n', xr, ac)))
+    off = float(np.degrees(np.angle(np.mean(np.exp(1j * np.radians(ang)))))) if len(ang) else np.nan
+    dang = (ang - off + 180) % 360 - 180 if len(ang) else np.full(1, np.nan)
+    n_ee = np.einsum('nji,nj->ni', Tee_v[ok, :3, :3], cam['T'][ok, :3, 2])
+    grip = np.degrees(np.arccos(np.clip(n_ee @ rob['ee_from_tray'][:3, 2], -1, 1)))
+    q = lambda x, p: round(float(np.percentile(np.abs(x), p)), 2)
+    return dict(view=view, rows=int(ok.sum()), tilt_range_deg=[round(float(cam['tilt'][ok].min()), 1), round(float(cam['tilt'][ok].max()), 1)],
+                tilt_diff_deg=dict(bias=round(float(np.median(d0)), 2), median_abs=q(d0, 50), p90_abs=q(d0, 90), rms=round(float(np.sqrt(np.mean(d0 ** 2))), 2)),
+                best_lag_ms=round(best * 1000), lag_at_search_limit=bool(abs(best) >= TRAY['max_lag_s'] - 1e-9), tilt_reversals=turns,
+                lag_identifiable=bool(turns >= 2 and abs(best) < TRAY['max_lag_s'] - 1e-9),
+                tilt_diff_at_best_lag_deg=dict(bias=round(float(np.median(d1)), 2), median_abs=q(d1, 50), p90_abs=q(d1, 90), rms=round(float(np.sqrt(np.mean(d1 ** 2))), 2),
+                                               rms_without_bias=round(float(min(rms)), 2)),
+                normal_angle_deg=dict(median=q(nang, 50), p90=q(nang, 90)), axis_rows=int(ax_ok.sum()), axis_offset_deg=round(off, 1), axis_spread_deg=dict(median=q(dang, 50), p90=q(dang, 90)),
+                tray_in_gripper_deg=dict(median=q(grip, 50), p90=q(grip, 90), first_third=q(grip[:len(grip) // 3], 50), last_third=q(grip[-(len(grip) // 3):], 50)),
+                _series=dict(t=cam['t'][ok], tilt_camera=cam['tilt'][ok], tilt_robot=tilt_r[ok]))
+
+
+def gravity_in_tray(kin, p_box, up, dynamic, v_rel=None):
+    """Effective gravity per sample in the tray frame (m/s^2): -G up, minus (when `dynamic`, robot-held) the acceleration of the tray point under
+    the box (origin acceleration + alpha x r + omega x (omega x r)) and the Coriolis term 2 omega x v of the box moving at v_rel (tray frame) on
+    the turning tray; quasi-static for hand-held trays. Returns g_tray (n,3)."""
+    g = np.tile(-G * np.asarray(up, float), (len(p_box), 1))
+    if dynamic:
+        r = p_box - kin['p']
+        g -= kin['a0'] + np.cross(kin['alpha'], r) + np.cross(kin['omega'], np.cross(kin['omega'], r))
+    gt = np.einsum('nji,nj->ni', kin['R'], g)
+    if dynamic and v_rel is not None:
+        gt -= 2 * np.cross(np.einsum('nji,nj->ni', kin['R'], kin['omega']), np.nan_to_num(v_rel))
+    return gt
+
+
+def kinetic_fit(t, s, gu, gn):
+    """Least squares s(t) = s0 + v0 (t - t0) + I[gu](t) - mu I[gn](t), I = double time integral from t0 (trapezoid on a 1 ms grid; gu, gn
+    interpolated linearly): the box sliding along one direction under the in-plane gravity gu and the floor-normal gravity gn with Coulomb
+    friction mu. Returns mu, its standard error under white noise (a few samples: not an uncertainty), s0, v0 and the RMS residual (m)."""
+    tg = np.arange(t[0], t[-1] + 5e-4, 1e-3)
+    I = {}
+    for name, x in (('u', gu), ('n', gn)):
+        v = np.r_[0, np.cumsum(0.5 * (np.interp(tg[1:], t, x) + np.interp(tg[:-1], t, x)) * 1e-3)]
+        I[name] = np.interp(t, tg, np.r_[0, np.cumsum(0.5 * (v[1:] + v[:-1]) * 1e-3)])
+    A = np.stack([np.ones(len(t)), t - t[0], -I['n']], 1)
+    coef, *_ = np.linalg.lstsq(A, s - I['u'], rcond=None)
+    r = s - I['u'] - A @ coef
+    cov = np.linalg.inv(A.T @ A) * (r @ r) / max(len(t) - 3, 1)
+    return dict(mu=float(coef[2]), se=float(np.sqrt(cov[2, 2])), s0=float(coef[0]), v0=float(coef[1]), rms_m=float(np.sqrt(np.mean(r ** 2))))
+
+
+def runs_of(mask):
+    """[first, last] index pairs of the runs of True in a boolean array."""
+    k = np.flatnonzero(mask)
+    return [[int(a[0]), int(a[-1])] for a in np.split(k, np.flatnonzero(np.diff(k) > 1) + 1) if len(a)] if len(k) else []
+
+
+def tray_clip(C):
+    """The box on the tray, one clip (corrected left series). Tray frame: robot-held from the robot pose (robot_tray), held by hand from both
+    cameras' floor planes (camera_floor); either smoothed in time by TrayKinematics; both cameras are compared with the robot on robot-held clips
+    (compare_tilt). Up = friction.vertical (vertical()). Box in the tray frame: in-plane position uv, lowest box point above the floor (the floor
+    height taken at the box resting at the clip start); a sample is valid when accepted by the analysis (the jump test), its lowest point within
+    tray.floor_mm of the floor and its centre inside the left camera's footprint (+ tray.inside_margin_mm). Relative velocity from the local
+    fits of analysis.velocity_fits within gap-free runs of valid samples. Effective gravity in the tray frame (gravity_in_tray; robot-held with
+    the tray's own acceleration and the Coriolis term). Slip onsets: a rest = tray.rest_s of samples all within tray.still_mm of their median
+    (slow creep counts as motion, not as rest); the box has left the last rest once it is more than d_noise + tray.onset_mm from the rest's
+    median and stays beyond d_noise for the next samples, d_noise = max(tray.noise_mm, the rest scatter: median + 3 robust sigma); the onset
+    lies between the last sample within d_noise and that sample, and the tilt there gives tan(tilt) = mu_s. The largest tilt the box held at
+    rest in the clip before the onset (any rest so far, or within d_noise of this rest position and not moving since the previous onset) is
+    recorded: tan of it is a lower bound of mu_s. Usable for mu_s:
+    the tilt rising through the bracket, its middle not below the held tilt by more than tray.held_tol_deg, a plain slide down the slope, the
+    box's own tilt within tray.tilt_agree_deg of the tray tilt and (robot-held) the tray accelerating less than tray.accel_max_m_s2 - the same
+    rule for first onsets and restarts. Impacts: a change of the relative velocity between neighbouring samples that gravity and friction
+    (mu <= 1) cannot make, by more than tray.impact_dv_m_s; path-edge stops: a motion that ends within tray.contact_mm, along its direction of
+    travel, of the edge of the box's own path (convex hull of its positions; not tied to the tray outline). Free slides: moving runs (speed >
+    tray.moving_m_s) without an impact, at least tray.min_free_samples samples and tray.min_free_mm long, straight within tray.straight_mm; a
+    slip belongs to the first run at its bracket, and that slide runs from the slip's last sample at rest to its fastest sample (down the
+    slope the box only speeds up until it meets a wall); kinetic friction from kinetic_fit along the run's direction, with the spread from
+    dropping its first or last sample."""
+    from series import velocity
+    from support.moving_plane import TrayKinematics
+    from scipy.spatial import ConvexHull
+    if not clip_file(C['o'], 'corrected', 'left').exists():
+        return dict(clip=C['rec']['clip'], folder=rel(C['o']), source=C['run'], motion=C['rec']['motion'], analysis='not evaluated: no corrected left series (analyse)'), {}
+    z = np.load(clip_file(C['o'], 'corrected', 'left'))
+    Pw, acc, t, n = z['poses_world'], z['accepted'].astype(bool), C['methods']['FP-L']['t'], C['n']
+    est = C['methods']['FP-L']['ok']
+    out = dict(clip=C['rec']['clip'], folder=rel(C['o']), source=C['run'], setting=C['rec']['setting'], motion=C['rec']['motion'], segment=C['rec']['entry'].get('segment'),
+               rows=int(n), estimated=int(est.sum()), accepted=int(acc.sum()), rejected_by_jump_test=int((est & ~acc).sum()),
+               time_s=[round(float(C['clock'][0]), 3), round(float(C['clock'][-1]), 3)])
+    arr = dict(t=t, clock=C['clock'], acc=acc, p_world=Pw[:, :3, 3])
+    up, ambiguity = vertical(C['run'])
+    out.update(vertical=F['vertical'], vertical_ambiguity_deg=round(ambiguity, 2))
+    cams = {v: camera_tray(C, v, up) for v in VIEWS if clip_file(C['o'], 'tray_planes', v).exists()}
+    ks = np.flatnonzero(acc)
+    rob = robot_tray(C, t, Pw, acc) if C['rec']['motion'] == 'robot tray' else None
+    if len(ks) < 6 or (rob is None and 'left' not in cams):
+        out['analysis'] = 'not evaluated: ' + ('fewer than 6 accepted samples' if len(ks) < 6 else 'no tray pose (held by hand and no tray planes, or no grasp in the log)')
+        return out, arr
+    if rob is not None:
+        T, ok_frame, source = rob['T'], rob['info']['in_log'] & (rob['info']['grasp'] > 0.5), 'robot: base_from_ee (log) @ ee_from_tray (resting box at the clip start)'
+    else:
+        T, ok_frame, how, cam_sigma = camera_floor(cams)
+        source = 'cameras: floor planes of both cameras (camera_floor), left footprint centroid, base x on the floor; smoothed'
+        out.update(camera_floor_rows=how, camera_tilt_sigma_deg=None if cam_sigma is None else round(cam_sigma, 2))
+    kin = TrayKinematics(t[ok_frame], T[ok_frame], **TRAY['smoothing']).at(t)
+    R, o = kin['R'], kin['p']
+    p_rel = np.einsum('nji,nj->ni', R, Pw[:, :3, 3] - o)
+    Rrel = np.einsum('nji,njk->nik', R, Pw[:, :3, :3])
+    low = p_rel[:, 2] - 0.5 * np.abs(Rrel[:, 2, :]) @ REAL
+    rest_low = float(np.nanmedian(low[ok_frame & acc][:5]))   # the floor height is taken at the box resting at the clip start, as its tilt is
+    low = low - rest_low
+    on_floor = np.abs(low) <= TRAY['floor_mm'] / 1000
+    inside = np.ones(n, bool)
+    if 'left' in cams:
+        cl = cams['left']
+        q = np.einsum('nji,nj->ni', np.nan_to_num(cl['T'][:, :3, :3]), Pw[:, :3, 3] - np.nan_to_num(cl['T'][:, :3, 3]))
+        m = TRAY['inside_margin_mm'] / 1000
+        e = cl['extent']
+        inside = ~cl['ok'] | ((q[:, 0] > e[:, 0] - m) & (q[:, 0] < e[:, 1] + m) & (q[:, 1] > e[:, 2] - m) & (q[:, 1] < e[:, 3] + m))
+    valid = acc & ok_frame & on_floor & inside & np.isfinite(p_rel).all(1)
+    out.update(rejected_no_tray_frame=int((acc & ~ok_frame).sum()), rejected_off_floor=int((acc & ok_frame & ~on_floor).sum()),
+               rejected_outside_tray=int((acc & ok_frame & on_floor & ~inside).sum()))
+    uv = p_rel[:, :2]
+    seg = np.where(valid, np.cumsum(~valid | C['gap']['left']), -1)
+    _, vel, _ = velocity(t, uv, seg)
+    speed = np.linalg.norm(vel, axis=1)
+    g_t = gravity_in_tray(kin, Pw[:, :3, 3], up, dynamic=rob is not None, v_rel=np.c_[vel, np.zeros(n)])
+    g_in, g_n = g_t[:, :2], -g_t[:, 2]
+    tilt = np.degrees(np.arctan2(np.linalg.norm(g_in, axis=1), g_n))   # effective tilt: floor normal against the (effective) gravity
+    tilt_static = tilt_of(R[:, :, 2], up)
+    g_world = np.einsum('nij,nj->ni', R, g_t)   # the box's own tilt: its axis closest to the tray normal against the effective gravity
+    face = np.argmax(np.abs(Rrel[:, 2, :]), axis=1)
+    nb = Pw[np.arange(n), :3, face] * np.sign(Rrel[np.arange(n), 2, face])[:, None]
+    tilt_box = np.degrees(np.arccos(np.clip(-np.einsum('ni,ni->n', nb, g_world) / np.linalg.norm(g_world, axis=1), -1, 1)))
+    cam_tilt = {v: np.interp(t, c_['t'][c_['ok']], c_['tilt'][c_['ok']]) if c_['ok'].sum() >= 2 else np.full(n, np.nan) for v, c_ in cams.items()}
+    # impacts: neighbouring raw velocities differ by more than gravity plus friction (mu <= 1) can explain
+    impact = np.zeros(n, bool)
+    vr = np.full((n, 2), np.nan)
+    for s_ in np.unique(seg[seg >= 0]):
+        k = np.flatnonzero(seg == s_)
+        if len(k) >= 2:
+            vr[k[1:]] = np.diff(uv[k], axis=0) / np.diff(t[k])[:, None]
+        for a, b, c_ in zip(k, k[1:], k[2:]):
+            dt = 0.5 * (t[c_] - t[a])
+            dv = vr[c_] - vr[b] - g_in[b] * dt
+            impact[b] = np.linalg.norm(dv) > g_n[b] * dt + TRAY['impact_dv_m_s']
+    hull_d = np.full(n, np.nan)
+    if valid.sum() >= 4:
+        H = ConvexHull(uv[valid])
+        hull_d[valid] = -np.max(uv[valid] @ H.equations[:, :2].T + H.equations[:, 2], axis=1)
+    still, moving = valid & (speed < TRAY['still_m_s']), valid & (speed > TRAY['moving_m_s'])
+    edge = np.zeros(n, bool)   # a motion that ends at the edge of the box's own path (convex hull of its positions), in its direction of travel
+    for a, b in runs_of(moving):
+        if valid.sum() >= 4 and b > a:
+            u = uv[b] - uv[a]
+            u /= max(np.linalg.norm(u), 1e-9)
+            A_, c_ = H.equations[:, :2], H.equations[:, 2]
+            au = A_ @ u
+            ahead = (-(A_ @ uv[b] + c_) / np.where(au > 1e-9, au, np.nan))   # distance to each hull edge it moves toward
+            edge[b] = np.nanmin(ahead) <= TRAY['contact_mm'] / 1000 if np.isfinite(ahead).any() else False
+    slips, rest, vk, rested = [], None, np.flatnonzero(valid), set()
+    for i, k in enumerate(vk):   # a rest = tray.rest_s of samples all within tray.still_mm of their median; a slip = the box leaving the last rest
+        W = vk[(t[vk] >= t[k] - TRAY['rest_s']) & (t[vk] <= t[k])]
+        if len(W) >= 4 and np.linalg.norm(uv[W] - np.median(uv[W], axis=0), axis=1).max() <= TRAY['still_mm'] / 1000:
+            rest = W
+            rested.update(W.tolist())
+            continue
+        if rest is None:
+            continue
+        uv0 = np.median(uv[rest], axis=0)
+        d = np.linalg.norm(uv - uv0, axis=1)
+        dn = max(TRAY['noise_mm'] / 1000, 3 * 1.4826 * float(np.median(np.abs(d[rest] - np.median(d[rest])))) + float(np.median(d[rest])))
+        after = vk[i:i + 3]
+        if d[k] <= dn + TRAY['onset_mm'] / 1000 or (d[after] <= dn).any():   # not yet left, or back at once (noise)
+            continue
+        calm = [j for j in vk if rest[0] <= j < k and d[j] <= dn]
+        a, b, lo, hi, rest = rest[0], rest[-1], calm[-1], k, None
+        start = slips[-1]['idx'][1] + 1 if slips else 0   # the tilts the box held at rest in this clip before the onset: every rest so far, and
+        held = [j for j in vk if j <= lo and (j in rested or (start <= j and d[j] <= dn and speed[j] < TRAY['moving_m_s']))] or [lo]   # this rest position
+        jh = max(held, key=lambda j: tilt[j])
+        far = [k for k in range(hi, n) if valid[k] and d[k] > TRAY['direction_mm'] / 1000]
+        u = (uv[far[0]] - uv0) / np.linalg.norm(uv[far[0]] - uv0) if far else (uv[hi] - uv0) / max(np.linalg.norm(uv[hi] - uv0), 1e-9)
+        dh = g_in[hi] / max(np.linalg.norm(g_in[hi]), 1e-9)
+        tl, th = np.interp(t[lo], t, tilt), np.interp(t[hi], t, tilt)
+        rate = float(np.polyfit(t[max(lo - 3, 0):hi + 1], tilt[max(lo - 3, 0):hi + 1], 1)[0]) if hi - max(lo - 3, 0) >= 2 else np.nan
+        near = lambda ks_: [k for k in ks_ if 0 <= k < n and valid[k] and np.isfinite(tilt_box[k])]   # the box's own tilt at the bracket ends (3 samples each)
+        tb = [float(np.median(tilt_box[near(range(lo - 2, lo + 1))])) if near(range(lo - 2, lo + 1)) else np.nan,
+              float(np.median(tilt_box[near(range(hi, hi + 3))])) if near(range(hi, hi + 3)) else np.nan]
+        sl = dict(rest_rows=[int(C['rows'][a]), int(C['rows'][b])], clock_s=[round(float(C['clock'][lo]), 3), round(float(C['clock'][hi]), 3)],
+                  t=[round(float(t[lo]), 3), round(float(t[hi]), 3)], idx=[int(lo), int(hi)], noise_mm=round(dn * 1000, 2), first_in_clip=not slips,
+                  tilt_deg=[round(float(tl), 2), round(float(th), 2)], tilt_static_deg=[round(float(np.interp(t[lo], t, tilt_static)), 2), round(float(np.interp(t[hi], t, tilt_static)), 2)],
+                  mu_s_range=[round(float(np.tan(np.radians(tl))), 3), round(float(np.tan(np.radians(th))), 3)],
+                  held_tilt_deg=round(float(tilt[jh]), 2), held_clock_s=round(float(C['clock'][jh]), 3), mu_s_lower_bound=round(float(np.tan(np.radians(tilt[jh]))), 3),
+                  tilt_box_deg=[round(x, 2) for x in tb] if np.isfinite(tb).all() else None,
+                  tilt_camera_deg={v: [round(float(x[lo]), 2), round(float(x[hi]), 2)] for v, x in cam_tilt.items()},
+                  tilt_rate_deg_s=round(rate, 1), downhill_angle_deg=round(float(np.degrees(np.arccos(np.clip(u @ dh, -1, 1)))), 1),
+                  tray_accel_m_s2=round(float(np.linalg.norm(g_t[hi] + G * R[hi].T @ up)), 2) if rob is not None else None,
+                  start_from_path_edge_mm=round(float(hull_d[lo]) * 1000, 1) if np.isfinite(hull_d[lo]) else None)
+        why = [f"the tilt falls through the bracket ({tl:.1f} -> {th:.1f} deg): the hand or the robot moved the box, not the slope"] if th <= tl else []
+        why += ([f"the box had held {sl['held_tilt_deg']} deg at rest (at {sl['held_clock_s']} s), more than {TRAY['held_tol_deg']} deg above the onset's {0.5 * (tl + th):.1f} deg"]
+                if 0.5 * (tl + th) < sl['held_tilt_deg'] - TRAY['held_tol_deg'] else [])
+        why += [f"slides {sl['downhill_angle_deg']} deg off the downhill direction (a wall or the tray's own motion)"] if sl['downhill_angle_deg'] > TRAY['downhill_max_deg'] else []
+        why += ([f"the box's own tilt differs from the tray tilt by {abs(np.mean(sl['tilt_box_deg']) - np.mean(sl['tilt_deg'])):.1f} deg"]
+                if sl['tilt_box_deg'] and abs(np.mean(sl['tilt_box_deg']) - np.mean(sl['tilt_deg'])) > TRAY['tilt_agree_deg'] else [])
+        why += [f"tray accelerating at {sl['tray_accel_m_s2']} m/s^2"] if sl['tray_accel_m_s2'] is not None and sl['tray_accel_m_s2'] > TRAY['accel_max_m_s2'] else []
+        sl.update(usable=not why, not_usable_because=why)
+        slips.append(sl)
+    free, taken = [], set()
+    for a, b in runs_of(moving & ~impact):
+        k = [j for j in range(a, b + 1) if valid[j] and seg[j] == seg[a]]
+        own = [i for i, sl in enumerate(slips) if i not in taken and a - 3 <= sl['idx'][1] <= b]
+        if own:   # a slide from rest: from the slip's last sample at rest to the run's fastest sample (down the slope the box only speeds up until it meets a wall)
+            si = own[0]
+            taken.add(si)
+            k = [j for j in range(slips[si]['idx'][0], b + 1) if valid[j]]
+            k = k[:int(np.argmax(speed[k])) + 1]
+        L = float(np.linalg.norm(uv[k[-1]] - uv[k[0]])) if k else 0.0
+        if len(k) < TRAY['min_free_samples'] or L < TRAY['min_free_mm'] / 1000:
+            if own:   # a slip whose acceleration phase is too short to fit: recorded, not fitted
+                free.append(dict(clock_s=[round(float(C['clock'][k[0]]), 3), round(float(C['clock'][k[-1]]), 3)], idx=[int(k[0]), int(k[-1])], samples=len(k), from_rest=True,
+                                 slip=si, length_mm=round(L * 1000, 1), ends='speed peak (from rest)',
+                                 status=f"not evaluated: {len(k)} samples / {L * 1000:.0f} mm from rest to the speed peak (fit needs {TRAY['min_free_samples']} and {TRAY['min_free_mm']} mm)"))
+            continue
+        k = np.array(k)
+        dvec = uv[k[-1]] - uv[k[0]]
+        u = dvec / L
+        perp = (uv[k] - uv[k[0]]) @ np.array([-u[1], u[0]])
+        rec = dict(rows=[int(C['rows'][k[0]]), int(C['rows'][k[-1]])], t=[round(float(t[k[0]]), 3), round(float(t[k[-1]]), 3)],
+                   clock_s=[round(float(C['clock'][k[0]]), 3), round(float(C['clock'][k[-1]]), 3)], idx=[int(k[0]), int(k[-1])], samples=int(len(k)),
+                   length_mm=round(L * 1000, 1), straightness_mm=round(float(np.sqrt(np.mean(perp ** 2))) * 1000, 1), tilt_mean_deg=round(float(np.mean(tilt[k])), 1),
+                   tilt_rate_deg_s=round(float(np.polyfit(t[k], tilt[k], 1)[0]), 1),
+                   downhill_share=round(float(np.mean(g_in[k] @ u) / max(np.mean(np.linalg.norm(g_in[k], axis=1)), 1e-9)), 2),
+                   from_rest=bool(own), slip=own[0] if own else None,
+                   ends='speed peak (from rest)' if own else 'impact' if b + 1 < n and impact[b + 1] else 'stops at the edge of its own path' if edge[b]
+                   else 'slows or leaves the valid samples')
+        rec['tilt_box_mean_deg'] = round(float(np.nanmean(tilt_box[k])), 1)
+        if rec['straightness_mm'] > TRAY['straight_mm']:
+            rec['status'] = f"not evaluated: curved (perpendicular RMS {rec['straightness_mm']} mm > {TRAY['straight_mm']} mm)"
+        elif abs(rec['tilt_box_mean_deg'] - rec['tilt_mean_deg']) > TRAY['tilt_agree_deg']:
+            rec['status'] = f"not evaluated: the box's own tilt ({rec['tilt_box_mean_deg']} deg) differs from the tray tilt ({rec['tilt_mean_deg']} deg) by more than {TRAY['tilt_agree_deg']} deg"
+        else:
+            fit = lambda kk: kinetic_fit(t[kk], (uv[kk] - uv[kk[0]]) @ u, g_in[kk] @ u, g_n[kk])
+            f = fit(k)
+            drop = [fit(kk)['mu'] for kk in (k[1:], k[:-1]) if len(kk) >= 4]   # the window: first or last sample dropped (3 unknowns: at least 4 samples)
+            rec.update(status='fitted', mu_k=round(f['mu'], 3), mu_k_fit_se=round(f['se'], 3), mu_k_window=round(max([abs(x - f['mu']) for x in drop] or [0.0]), 3),
+                       v0_m_s=round(f['v0'], 3), rms_mm=round(f['rms_m'] * 1000, 2))
+        free.append(rec)
+    out.update(analysis='evaluated', tray_source=source, floor_offset_at_rest_mm=round(rest_low * 1000, 1), valid_share=round(float(valid[acc].mean()), 3) if acc.any() else 0.0,
+               on_floor_share=round(float(on_floor[acc].mean()), 3), inside_share=round(float(inside[acc].mean()), 3),
+               lowest_point_mm=summary(low[acc] * 1000), tilt_deg=[round(float(np.nanmin(tilt[valid])), 1), round(float(np.nanmax(tilt[valid])), 1)] if valid.any() else None,
+               travel_mm=round(float(np.nansum(np.linalg.norm(np.diff(uv[valid], axis=0), axis=1))) * 1000, 1),
+               impacts=int(impact.sum()), impact_clock_s=[round(float(C['clock'][k]), 3) for k in np.flatnonzero(impact)],
+               path_edge_stops=int(edge.sum()), path_edge_stop_clock_s=[round(float(C['clock'][k]), 3) for k in np.flatnonzero(edge)], slips=slips, free_slides=free,
+               still_max_tilt_deg=round(float(np.nanmax(tilt[still])), 1) if still.any() else None,   # the box at rest at this tilt (held by friction or by a wall)
+               still_max_tilt_clock_s=round(float(C['clock'][np.flatnonzero(still)[np.nanargmax(tilt[still])]]), 3) if still.any() else None,
+               camera_planes={v: dict(rows_with_plane=round(float(c_['ok'].mean()), 3), sigma_mm=summary(c_['sigma_mm'][c_['ok']]), inliers=summary(c_['inliers'][c_['ok']]))
+                              for v, c_ in cams.items()})
+    arr.update(valid=valid, on_floor=on_floor, inside=inside, uv=uv, low=low, speed=speed, tilt=tilt, tilt_static=tilt_static, tilt_box=tilt_box, impact=impact, path_edge=edge,
+               hull_mm=hull_d * 1000, still=still, moving=moving, g_in=g_in, g_n=g_n)
+    if rob is not None:
+        out.update(ee_from_tray=rob['ee_from_tray'], reference_rows=rob['reference_rows'], grasp_normal_angle_deg=rob['grasp_normal_angle_deg'], reference_spread_mm=rob['reference_spread_mm'],
+                   gripped_s=rob['info']['gripped_s'], robot_clock_jitter_ms=rob['info']['clock_jitter_ms'], robot_clock_residual_ms=rob['info']['clock_residual_ms'],
+                   camera_vs_robot=[compare_tilt(C, rob, c_, v, up) for v, c_ in cams.items()])
+        for cmp_ in out['camera_vs_robot']:
+            s_ = cmp_.pop('_series', None)
+            if s_:
+                arr.update({f'{cmp_["view"]}_{k}': x for k, x in s_.items()})
+    for v, c_ in cams.items():
+        arr[f'{v}_camera_t'], arr[f'{v}_camera_tilt'], arr[f'{v}_camera_ok'] = c_['t'], c_['tilt'], c_['ok']
+    return out, arr
+
+
+def onset_uncertainty(sl, sigma_deg):
+    """mu_s of one slip onset: tan of the tilt halfway through the onset bracket, +- half the bracket range (timing) and sec^2 x the tilt
+    accuracy, combined in quadrature. Tilt accuracy = the larger of sigma_deg (the method's, with the vertical ambiguity) and half the spread of
+    the tilt sources at the bracket middle (tray frame, the box's own face, each camera's floor plane)."""
+    lo, hi = sl['mu_s_range']
+    mid = lambda x: 0.5 * sum(x)
+    src = [mid(sl['tilt_deg'])] + ([mid(sl['tilt_box_deg'])] if sl.get('tilt_box_deg') else []) + [mid(x) for x in sl['tilt_camera_deg'].values() if np.isfinite(x).all()]
+    sigma = max(sigma_deg, (max(src) - min(src)) / 2)
+    th = np.radians(mid(sl['tilt_deg']))
+    tilt_part = sigma * np.pi / 180 / np.cos(th) ** 2
+    return dict(mu_s=round(float(np.tan(th)), 3), timing=round(abs(hi - lo) / 2, 3), tilt=round(float(tilt_part), 3),
+                total=round(float(np.hypot(abs(hi - lo) / 2, tilt_part)), 3), tilt_sigma_deg=round(float(sigma), 2), method_sigma_deg=round(float(sigma_deg), 2),
+                tilt_sources_deg=[round(float(x), 1) for x in src])
+
+
+def tray_stage(clips, out):
+    """trays.json (every tray clip, tray_clip) with mu_s per slip onset and mu_k per free slide with their uncertainties, the per-clip series
+    (CLIP_FILES tray) and time-series plots (CLIP_FILES tray_plot), and the moving-plane fit inputs (video_sysid) for every robot-held free slide
+    from rest with >= tray.min_slide_samples samples: observation file (world = robot base; tray frame from the robot pose; gravity = -G up,
+    friction.vertical) and one EKI and one CEM config, window = the rest before it and the slide; staged.json names them with the sha1 of the
+    observation file and the config (fit_names fits only these; reports pair a fit with its slide only when the sha1 it was fitted on matches).
+    Tilt accuracy: robot-held = the clock (the camera-robot lag, measured on clips whose tilt reverses, else tray.robot_clock_ms; x tilt rate),
+    the resting-box reference (tray.tilt_sigma_deg, a priori) and the drift of the tray in the gripper over the clip (camera, first against last
+    third); hand-held = the clip's own camera disagreement (camera_floor); both with the vertical ambiguity in quadrature. mu_k: the fit window
+    (first or last sample dropped), the fit scatter and sec^2 x the tilt accuracy. Everything is computed first and written last, so a failure
+    leaves the previous outputs as they were."""
+    import reports
+    from scipy.spatial.transform import Rotation
+    out, T_ = Path(out), TRAY
+    res, arrays = [], {}
+    for C in sorted(clips, key=lambda C: C['rec']['motion'] != 'robot tray'):
+        o, arr = tray_clip(C)
+        o.update(flips_resolved=C['d2'].get('L', {}).get('flips_resolved'))
+        res.append(o)
+        arrays[o['clip']] = (C, arr)
+    rows = [c for o in res for c in o.get('camera_vs_robot', []) if c['view'] == 'left' and 'tilt_diff_deg' in c]
+    pooled = float(np.sqrt(sum(c['tilt_diff_deg']['rms'] ** 2 * c['rows'] for c in rows) / sum(c['rows'] for c in rows))) if rows else None
+    lags = [c['best_lag_ms'] for c in rows if c['lag_identifiable']]
+    lag = abs(float(np.median(lags))) if lags else T_['robot_clock_ms']
+    accuracy = dict(robot_held_camera_tilt_rms_deg=round(pooled, 2) if pooled is not None else None, clips=len(rows), rows=sum(c['rows'] for c in rows),
+                    rule='left camera floor-plane tilt minus the robot tray tilt at the same capture times (no lag), RMS pooled over the robot-held clips; '
+                         'robot-held trays in the air only, not the hand-held estimate (that uses each clip\'s own left/right disagreement)',
+                    clock_lag_ms=round(lag), clock_lag_from=f'median best lag of {len(lags)} robot-held clips whose tilt reverses at least twice' if lags
+                    else 'tray.robot_clock_ms (no robot-held clip with a reversing tilt)')
+    staged, writes = [], []
+    for o in res:
+        if o.get('analysis') != 'evaluated':
+            continue
+        left = [c for c in o.get('camera_vs_robot', []) if c['view'] == 'left' and 'best_lag_ms' in c]
+        drift = abs(left[0]['tray_in_gripper_deg']['last_third'] - left[0]['tray_in_gripper_deg']['first_third']) if left else 0.0
+        amb = o['vertical_ambiguity_deg']
+        if o['motion'] == 'robot tray':   # robot tilt error: the clock (lag x tilt rate), the resting-box reference, the tray turning in the gripper, the vertical
+            sigma = lambda rate: float(np.sqrt((abs(rate) * lag / 1000) ** 2 + T_['tilt_sigma_deg'] ** 2 + drift ** 2 + amb ** 2))
+        else:
+            cam = o.get('camera_tilt_sigma_deg') if o.get('camera_tilt_sigma_deg') is not None else T_['tilt_sigma_deg']
+            sigma = lambda rate: float(np.hypot(cam, amb))
+        for sl in o['slips']:
+            sl['mu_s'] = onset_uncertainty(sl, sigma(sl['tilt_rate_deg_s'] if np.isfinite(sl['tilt_rate_deg_s']) else 0.0))
+        for fs in o['free_slides']:
+            if fs.get('mu_k') is not None:
+                sig = max(sigma(fs['tilt_rate_deg_s']), abs(fs['tilt_box_mean_deg'] - fs['tilt_mean_deg']) / 2)
+                tilt_part = sig * np.pi / 180 / np.cos(np.radians(fs['tilt_mean_deg'])) ** 2
+                fs.update(mu_k_tilt=round(float(tilt_part), 3), tilt_sigma_deg=round(sig, 2),
+                          mu_k_total=round(float(np.sqrt(fs['mu_k_window'] ** 2 + fs['mu_k_fit_se'] ** 2 + tilt_part ** 2)), 3))
+        C, arr = arrays[o['clip']]
+        writes.append((C, o, arr))
+        for j, fs in enumerate(o['free_slides']):   # moving-plane SIMPLE fit inputs (robot-held slides from rest)
+            if o['motion'] != 'robot tray' or not fs['from_rest'] or fs.get('mu_k') is None:
+                continue
+            sl = o['slips'][fs['slip']]
+            win = [k for k in range(int(np.flatnonzero(arr['valid'] & (arr['t'] >= arr['t'][sl['idx'][0]] - T_['rest_s']))[0]), fs['idx'][1] + 1) if arr['valid'][k]]
+            rec = dict(clip=o['clip'], slide=j, slip=fs['slip'], slide_t=fs['t'], window_rows=[int(C['rows'][win[0]]), int(C['rows'][win[-1]])], window_samples=len(win),
+                       slide_samples_in_window=fs['samples'])
+            if fs['samples'] < T_['min_slide_samples']:
+                staged.append(dict(rec, status=f"not evaluated: {fs['samples']} slide samples (< {T_['min_slide_samples']})"))
+                continue
+            staged.append(dict(rec, status='staged', name=f"{o['clip']}_slide{j}", win=win))
+    stage = []   # the moving-plane fit inputs of every staged slide, computed before anything is written
+    for rec in staged:
+        if rec['status'] != 'staged':
+            continue
+        C, o, arr = next(w for w in writes if w[1]['clip'] == rec['clip'])
+        win = rec.pop('win')
+        Pw = np.load(clip_file(C['o'], 'corrected', 'left'))['poses_world']
+        Tee, info = ee_at(C['run'], arr['t'])
+        up, _ = vertical(C['run'])
+        Fm = np.array(o['ee_from_tray'])
+        inwin = np.zeros(C['n'], bool)
+        inwin[win] = True
+        q = np.full((C['n'], 4), np.nan)
+        fin = np.isfinite(Pw).all((1, 2))
+        q[fin] = Rotation.from_matrix(Pw[fin, :3, :3]).as_quat()
+        stage.append((rec, dict(frame_ids=C['rows'], capture_times_seconds=arr['t'], positions_world_com=Pw[:, :3, 3], orientations_world=q, throw_index=np.where(inwin, 0, -1),
+                                valid_pose=arr['valid'], post_release_candidate=inwin, fit_eligible=inwin, box_dimensions_m=REAL, com_assumption=np.array('uniform_density_geometric_center'),
+                                support_kind=np.array('moving_plane'), tray_source=np.array('robot obs/ee_matrix (measured joints) @ ee_from_tray (resting box at the clip start)'),
+                                tray_world_from_tray=Tee @ Fm, tray_valid=info['in_log'] & (info['grasp'] > 0.5), interval_index=np.array([0]),
+                                interval_frames=np.array([rec['window_rows']]), interval_plane_offset_m=np.array([0.0]), gravity_world=-G * up, ee_from_floor=Fm,
+                                coordinate_frame=np.array("world = robot base (this recording's calibration); tray frame = floor plane, z = floor normal, z = 0 on the floor under the resting box"))))
+    for C, o, arr in writes:   # every output is written only now
+        np.savez_compressed(clip_file(C['o'], 'tray', make=True), **{k: np.asarray(v) for k, v in arr.items()})
+        reports.tray_plot(C, o, arr)
+    support = dict(kind='moving_plane', smoothing=T_['smoothing'], tray_sample_pad_s=T_['pad_s'])
+    for rec, npz in stage:
+        name = rec['name']
+        f = out / 'tray_fit' / f'{name}.npz'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(f, **npz)
+        rec['configs'], rec['sha1'] = {}, {}
+        for opt in ('eki', 'cem'):
+            c = out / 'configs' / f'tray_{name}_{opt}.yaml'
+            fit_config(c, f, out / 'tray_fit' / name / opt, [dict(clip=name, index=0, window_rows=rec['window_rows'])],
+                       opt, T_['ensemble_size'] if opt == 'eki' else T_['population_size'], T_['budget'], object_of(), support=support, min_rows=T_['min_slide_samples'],
+                       workers=T_['workers'])
+            rec['configs'][opt], rec['sha1'][opt] = c.stem, sha1_of(f, c)
+        rec['npz'] = rel(f)
+    write_json(out / 'trays.json', dict(camera_tilt_accuracy=accuracy, clips=res, settings=T_, vertical=F['vertical']))
+    write_json(out / 'tray_fit' / 'staged.json', staged)
+    return res, staged
+
+
+def tray_fit_summary(out, rec, opt):
+    """summary.json of one staged tray fit, only when it was fitted on exactly the staged files (run_fits' fitted_on.json sha1), else None."""
+    d = Path(out) / 'tray_fit' / rec['name'] / opt
+    if not (d / 'summary.json').exists() or not (d / 'fitted_on.json').exists():
+        return None
+    return json.loads((d / 'summary.json').read_text()) if json.loads((d / 'fitted_on.json').read_text()).get('sha1') == rec['sha1'][opt] else None
+
+
+def tray_checks(out):
+    """Tray checks of trays.json (thresholds: checks in the config): per evaluated clip the share of accepted samples on the tray floor and
+    inside the tray footprint; robot-held clips the left camera tilt against the robot (median |difference| at the best lag) and the tray in the
+    gripper (camera floor normal in the gripper frame against the resting box); and per slip onset the width of its bracket."""
+    from common import check
+    K, d = CFG['checks'], json.loads((Path(out) / 'trays.json').read_text())
+    res = []
+    for o in d['clips']:
+        if o.get('analysis') != 'evaluated':
+            res.append(check('tray clip evaluated', False, o.get('analysis'), 'a tray pose and accepted box samples', None, o['clip']))
+            continue
+        look = f"{o['folder']}/{CLIP_FILES['tray_plot']}"
+        res.append(check('box samples on the tray floor and inside the tray', o['valid_share'] >= K['tray_valid_share'],
+                         f"{100 * o['valid_share']:.0f}% of the accepted samples (on the floor {100 * o['on_floor_share']:.0f}%, inside {100 * o['inside_share']:.0f}%; "
+                         f"{o['rejected_by_jump_test']} rows rejected by the jump test before)", f"at least {100 * K['tray_valid_share']:g}%", look, o['clip'], x=o['valid_share']))
+        for c in o.get('camera_vs_robot', []):
+            if c['view'] == 'left' and 'tilt_diff_at_best_lag_deg' in c:
+                res.append(check('camera tray tilt against the robot (left)', c['tilt_diff_at_best_lag_deg']['median_abs'] <= K['tray_tilt_diff_deg'],
+                                 f"median |difference| {c['tilt_diff_at_best_lag_deg']['median_abs']} deg at lag {c['best_lag_ms']} ms ({c['tilt_diff_deg']['median_abs']} deg at 0 ms)",
+                                 f"at most {K['tray_tilt_diff_deg']:g} deg", look, o['clip'], x=c['tilt_diff_at_best_lag_deg']['median_abs']))
+                res.append(check('tray stays put in the gripper', c['tray_in_gripper_deg']['p90'] <= K['tray_in_gripper_deg'],
+                                 f"camera floor normal in the gripper frame {c['tray_in_gripper_deg']['median']} deg (p90 {c['tray_in_gripper_deg']['p90']}) from the resting-box normal; first / last third {c['tray_in_gripper_deg']['first_third']} / {c['tray_in_gripper_deg']['last_third']}",
+                                 f"p90 at most {K['tray_in_gripper_deg']:g} deg", look, o['clip'], x=c['tray_in_gripper_deg']))
+        for sl in o['slips']:
+            w = sl['t'][1] - sl['t'][0]
+            res.append(check('slip onset bracket', w <= K['tray_onset_bracket_s'], f"{w * 1000:.0f} ms at {sl['clock_s'][0]:.2f} s, mu_s {sl['mu_s']['mu_s']} +- {sl['mu_s']['total']}",
+                             f"at most {1000 * K['tray_onset_bracket_s']:g} ms", look, o['clip'], unit='slips', x=w))
+    return res
 
 if __name__ == '__main__':   # container side only: python scripts/friction.py predict DIR
     if sys.argv[1:2] == ['predict']:
