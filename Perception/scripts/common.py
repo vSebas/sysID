@@ -1,4 +1,5 @@
-"""Shared helpers of the Perception pipeline: settings (configs/pipeline.yaml), paths, summary statistics, rotations and the box symmetry.
+"""Shared helpers of the Perception pipeline: settings (configs/pipeline.yaml), paths, the clip folder layout, summary statistics, rotations and
+the box symmetry.
 
 Frames: world = robot base, z up, metres. Rotations are 3x3 matrices; the box (LIBERO butter mesh) has axes x long, y middle, z short with the
 origin at its bounding-box centre. Its D2 symmetry (identity and the three 180 deg turns about the box axes) cannot be told apart from the
@@ -16,31 +17,23 @@ D2_NAMES = ['identity', 'rot180_x', 'rot180_y', 'rot180_z']
 
 
 # Clip folder layout, the one place that names the files of a clip (relative to <clip>/, {view} = left | right). The record input.json stays at
-# the top; each stage writes into its own subfolder: prepare/ (clips.py), poses/ (poses.py), analysis/ (series.py, reports.analysis_plot).
+# the top; each stage writes into its own subfolder: prepare/ (clips.py, depth_lag.py), poses/ (poses.py), analysis/ (series.py, reports.analysis_plot).
 CLIP_FILES = dict(
     record='input.json',                       # cameras, review labels, selection entry (written last by prepare: its presence = prepared)
     images='prepare/images.npz',               # rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right (BGR)
-    depth='prepare/depth.npz',                 # raw aligned depth of the same rows, validity flags
-    depth_lag='prepare/depth_lag.npz',         # the gap-corrected depth (correct stage), never written over depth.npz
+    depth='prepare/depth.npz',                 # recorded aligned depth of the same rows, validity flags (the input of correct)
+    depth_lag='prepare/depth_lag.npz',         # the gap-corrected depth (correct), the input of poses; never written over depth.npz
     masks='prepare/masks_{view}.npz',          # SAM2 masks, packed bits
-    tray_masks='prepare/tray_masks_{view}.npz',   # tray clips with a tray prompt: SAM2 masks of the tray, packed bits
     mask_check='prepare/mask_check.jpg',
-    depth_check='prepare/depth_check.jpg',     # the depth under the masks as height above the clip's own table plane
-    stage_check='prepare/stage_check_{view}.jpg',   # correct stage, full frames: colour + mask | recorded depth | corrected depth | poses (depth_lag.check_images)
-    lag_check='prepare/lag_check_{view}.jpg',  # correct stage, flight and slide rows zoomed, depth as height above the table: recorded | corrected, with the poses
-    poses='poses/{view}.npz',                  # FoundationPose register: poses_cam (object-in-own-camera), completed, errors, config
-    poses_log='poses/{view}.json',             # progress report of the same run
-    poses_lag='poses/{view}_lag.npz',          # the same on the lag-corrected depth (config depth_lag on), next to the as-recorded poses
-    poses_lag_log='poses/{view}_lag.json',
+    depth_check='prepare/depth_check.jpg',     # the recorded depth under the masks as height above the clip's own table plane
+    stage_check='prepare/stage_check_{view}.jpg',   # correct: full frames, colour + mask | recorded depth | corrected depth | the registered object
+    lag_check='prepare/lag_check_{view}.jpg',  # correct: flight and slide rows zoomed, depth as height above the table, recorded | corrected
+    poses='poses/{view}_lag.npz',              # FoundationPose register per row on the gap-corrected depth (the _lag suffix says so): poses_cam, completed, errors, config
+    poses_log='poses/{view}_lag.json',         # progress report of the same run
     pose_check='poses/pose_check.jpg',
-    review_video='poses/review_{view}.mp4',    # overlay videos of the 2026-11-20 dense run (existing clips only)
     resolved='analysis/{view}_resolved.npz',   # world-frame series, D2 symmetry resolved, plausibility labels
-    corrected='analysis/{view}_corrected.npz', # the resolved series with the per-camera depth correction
-    analysis_check='analysis/analysis_check.png',
-    tray_planes='analysis/tray_{view}.npz',    # tray clips: the tray floor plane per row from that camera's depth inside the tray mask
-    tray_check='analysis/tray_check.jpg',      # the tray and box masks and the fitted floor over the frames
-    tray='analysis/tray.npz',                  # tray clips: tray pose, box in the tray frame, slips, impacts, path-edge stops (friction trays)
-    tray_plot='analysis/tray_series.png')
+    corrected='analysis/{view}_corrected.npz', # the resolved series with the per-camera depth correction (what friction reads)
+    analysis_check='analysis/analysis_check.png')
 
 
 def clip_file(clip, key, view=None, make=False):
@@ -59,31 +52,15 @@ def load_config(path=None):
 CFG = load_config(os.environ.get('PERCEPTION_CONFIG'))
 
 
-def lag_on():
-    """Config depth_lag.enabled (the default): poses register on the gap-corrected depth (prepare/depth_lag.npz) into poses/<view>_lag.npz, and
-    analyse and friction read those poses. Off: prepare/depth.npz and poses/<view>.npz, as the results stored before 2026-11-29."""
-    return bool((CFG.get('depth_lag') or {}).get('enabled'))
-
-
 def object_of(set_name=None):
     """The object a clip set films (config clip_sets.<set>.object over the assets defaults): name, mesh (FoundationPose), mesh_extents_m (the
     mesh's bounding box in its own frame, for heights and check images), dimensions_m (the real object in the mesh frame, for the fit) and shape
-    (None = the box; {kind: cylinder, radius_m, height_m} = an upright cylinder in the simulator, its axis the mesh axis `axis`)."""
+    (None = the box; {kind: cylinder, radius_m, height_m} = an upright cylinder in the simulator)."""
     a = CFG['assets']
     o = dict(name='box', mesh=a['mesh'], mesh_extents_m=a['mesh_extents_m'], dimensions_m=a['box_dimensions_m'], shape=None)
     if set_name and set_name in CFG['clip_sets']:
         o.update(CFG['clip_sets'][set_name].get('object') or {})
     return o
-
-
-def depth_key():
-    """CLIP_FILES key of the depth the pose and analysis stages use."""
-    return 'depth_lag' if lag_on() else 'depth'
-
-
-def poses_key(log=False):
-    """CLIP_FILES key of the poses the pose stage writes and the later stages read (log=True: its progress report)."""
-    return ('poses_lag' if lag_on() else 'poses') + ('_log' if log else '')
 
 
 def path(p):

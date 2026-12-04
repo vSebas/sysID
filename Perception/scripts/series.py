@@ -1,5 +1,5 @@
 """Pose analysis of prepared clips: FoundationPose series in the world frame, phases, plausibility labels, D2 symmetry resolution, local
-velocity fits, raw depth against the calibrated board plane, the per-camera depth correction, and the robot accuracy check (collection224).
+velocity fits, the recorded table depth against the calibrated board plane, and the per-camera depth correction.
 
 Frames and units: world = robot base (z up), metres. Times = seconds since the first trajectory row of the recording; every estimate sits at
 its own camera's capture time (left capture for the left camera, right capture for the right one). FoundationPose poses_cam are
@@ -9,7 +9,7 @@ and the depth-corrected series are written as separate files into the clip folde
 import json
 from pathlib import Path
 import numpy as np
-from common import CFG, CLIP_FILES, ROOT, VIEWS, D2, path, rel, summary, rot_angle_deg, tilt_deg, d2_resolve, chordal_mean, clip_file, depth_key, lag_on, poses_key, object_of
+from common import CFG, CLIP_FILES, VIEWS, D2, path, rel, summary, rot_angle_deg, tilt_deg, d2_resolve, chordal_mean, clip_file, object_of
 
 A = CFG['analysis']
 D2_RULE = ('Per camera, samples in time order: the first accepted sample keeps its raw orientation (the right camera instead takes the symmetric '
@@ -19,34 +19,23 @@ D2_RULE = ('Per camera, samples in time order: the first accepted sample keeps i
 
 
 # --------------------------------------------------------------------------------------------------------------------- clip series
-def phases(meta, clock, n, motion):
-    """Phase per row from the review labels in input.json (step_start clock): hand throws pre_release / flight / slide / rest (release and
-    landing interval), else before / moving / rest."""
+def phases(meta, clock, n):
+    """Phase per row of a hand throw from the review labels in input.json (step_start clock): pre_release until the release, flight until the
+    landing, slide until the last motion row, rest after it."""
     mot = sorted({int(k) for ix in (meta.get('motion_review') or {}).get('clip_indices', []) for k in ix})
-    first, last = (mot[0], mot[-1]) if mot else (n, -1)
-    rl = (meta.get('release_landing_review') or {}).get('interval_s')
-    out = []
-    for k in range(n):
-        if k > last:
-            out.append('rest')
-        elif motion == 'hand throw' and rl:
-            out.append('pre_release' if clock[k] < rl[0] else 'flight' if clock[k] <= rl[1] else 'slide')
-        elif motion == 'hand throw':
-            out.append('pre_release' if k < first else 'motion_unsplit')
-        else:
-            out.append('before' if k < first else 'moving')
-    return np.array(out, dtype=object)
+    last = mot[-1] if mot else -1
+    rl = meta['release_landing_review']['interval_s']
+    return np.array(['rest' if k > last else 'pre_release' if clock[k] < rl[0] else 'flight' if clock[k] <= rl[1] else 'slide' for k in range(n)], dtype=object)
 
 
 def segments(ok, phase, gap):
-    """Fit and jump segments: consecutive usable samples of one series in the same phase with no capture gap >= gap_ms of that camera;
-    'motion_unsplit' samples (a throw without its release label) are never joined."""
+    """Fit and jump segments: consecutive usable samples of one series in the same phase with no capture gap >= gap_ms of that camera."""
     seg, s, prev = np.full(len(phase), -1), -1, None
     for k in range(len(phase)):
         if not ok[k]:
             prev = None
             continue
-        if prev is None or phase[k] != phase[prev] or gap[prev + 1:k + 1].any() or phase[k] == 'motion_unsplit':
+        if prev is None or phase[k] != phase[prev] or gap[prev + 1:k + 1].any():
             s += 1
         seg[k] = s
         prev = k
@@ -84,19 +73,19 @@ def velocity(t, X, seg):
 def load_clip(rec):
     """One clip folder: phases, capture gaps and both cameras' FoundationPose series in the world frame (None when not estimated yet)."""
     o = path(rec['folder'])
-    if not any(clip_file(o, poses_key(), v).exists() for v in VIEWS):   # config depth_lag on: the poses on the lag-corrected depth
+    if not any(clip_file(o, 'poses', v).exists() for v in VIEWS):
         return None
     meta = json.loads(clip_file(o, 'record').read_text())
     z = np.load(clip_file(o, 'images'))
     tL, tR, clock, n = z['times'], z['right_capture_s'], z['step_start_s'], len(z['times'])
-    phase = phases(meta, clock, n, rec['motion'])
+    phase = phases(meta, clock, n)
     gap = {'left': np.r_[False, np.diff(tL) * 1e3 >= A['gap_ms']], 'right': np.r_[False, np.diff(tR) * 1e3 >= A['gap_ms']]}
     W = {v: np.array(meta['cameras'][v]['W']) for v in VIEWS}
-    obj = object_of(rec.get('set'))   # the filmed object: its mesh extents give the heights of the lowest point and of the resting face
+    obj = object_of(rec['set'])   # the filmed object: its mesh extents give the heights of the lowest point and of the resting face
     ext = np.array(obj['mesh_extents_m'])
     methods = {}
     for v in VIEWS:
-        f = clip_file(o, poses_key(), v)
+        f = clip_file(o, 'poses', v)
         if not f.exists():
             continue
         q = np.load(f)
@@ -137,10 +126,10 @@ def rest_stats(C, name):
 
 def implausible(C, name, table_mm):
     """Per estimated sample, in two passes. First below the table: lowest box point more than below_table_mm under the run's resting table
-    height (hand throws only). Then jumps, among the samples not below the table only (neighbours = the nearest such samples of the same
-    segment): position off the line through the two neighbours by more than 0.5 a_max dt1 dt2 + jump_base_mm, or at rest a rotation more than
-    rot_jump_rest_deg from both neighbours. The jump pass is repeated, each time removing only the worst offender (largest excess over its
-    tolerance), until no sample exceeds its tolerance; resid_mm is each tested sample's residual against its last neighbours."""
+    height. Then jumps, among the samples not below the table only (neighbours = the nearest such samples of the same segment): position off
+    the line through the two neighbours by more than 0.5 a_max dt1 dt2 + jump_base_mm, or at rest a rotation more than rot_jump_rest_deg from
+    both neighbours. The jump pass is repeated, each time removing only the worst offender (largest excess over its tolerance), until no sample
+    exceeds its tolerance; resid_mm is each tested sample's residual against its last neighbours."""
     m, n = C['methods'][name], C['n']
     below = m['ok'] & (m['zlow'] * 1000 < table_mm - A['below_table_mm']) if table_mm is not None else np.zeros(n, bool)
     jump, tested, resid = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan)
@@ -151,8 +140,6 @@ def implausible(C, name, table_mm):
             worst, excess = None, 1.0
             for a, k, b in zip(ks, ks[1:], ks[2:]):
                 ph = C['phase'][k]
-                if ph not in A['a_max_m_s2']:
-                    continue
                 pred = p[a] + (p[b] - p[a]) * (t[k] - t[a]) / (t[b] - t[a])
                 r = float(np.linalg.norm(p[k] - pred))
                 tested[k], resid[k] = True, r * 1000
@@ -183,19 +170,18 @@ def lr_pairs(C):
 
 
 def analyse(clips):
-    """Rest statistics, the per-run resting table height (hand throws: the median over the run's clips), plausibility labels and left/right pairs."""
+    """Rest statistics, the per-run resting table height (the median over the run's clips), plausibility labels and left/right pairs."""
     by_run = {}
     for C in clips:
         C['rest'] = {}
-        if C['rec']['motion'] == 'hand throw':
-            for name in C['methods']:
-                st = C['rest'][name] = rest_stats(C, name)
-                if st:
-                    by_run.setdefault((C['run'], name), []).append(st['ztab_mm'])
+        for name in C['methods']:
+            st = C['rest'][name] = rest_stats(C, name)
+            if st:
+                by_run.setdefault((C['run'], name), []).append(st['ztab_mm'])
     for C in clips:
         C['table'], C['impl'] = {}, {}
         for name in C['methods']:
-            own = by_run.get((C['run'], name)) if C['rec']['motion'] == 'hand throw' else None
+            own = by_run.get((C['run'], name))
             C['table'][name] = float(np.median(own)) if own else None
             C['impl'][name] = implausible(C, name, C['table'][name])
         C['lr'] = lr_pairs(C)
@@ -251,7 +237,7 @@ def save_resolved(C):
         np.savez_compressed(clip_file(C['o'], 'resolved', m['cam'], make=True), rows=C['rows'], capture_s=m['t'], poses_world_raw=m['T'],
                             poses_world_resolved=T, d2_index=r['d2'], accepted=r['acc'], below_table=C['impl'][f'FP-{s}']['below'], jump=C['impl'][f'FP-{s}']['jump'],
                             angle_to_previous_accepted_deg=r['angle_to_previous_deg'], d2_names=np.array(['identity', 'rot180_x', 'rot180_y', 'rot180_z']),
-                            rule=np.array(D2_RULE), source=np.array(rel(m['file'])), **({'depth': np.array(CLIP_FILES['depth_lag'])} if lag_on() else {}),
+                            rule=np.array(D2_RULE), source=np.array(rel(m['file'])), depth=np.array(CLIP_FILES['depth_lag']),
                             note=np.array("World frame = robot base (this recording's calibration); capture_s = this camera's capture time, s since the first "
                                           'trajectory row. poses_world_raw = FoundationPose output mapped to the world frame, unchanged.'))
 
@@ -282,12 +268,13 @@ def board_plane(run_dir):
 
 
 def depth_vs_plane(o, plane):
-    """Raw depth of the table on the last rest rows of one clip against the board plane, per camera: e = measured camera-z depth minus the depth
-    of the pixel ray's intersection with the plane (positive = farther), and the same error along the ray (range)."""
+    """Depth of the table on the last rest rows of one clip against the board plane, per camera: e = measured camera-z depth minus the depth of
+    the pixel ray's intersection with the plane (positive = farther), and the same error along the ray (range). Rest rows keep their recorded
+    depth, so the gap-corrected depth file serves."""
     import cv2
     dc_ = A['depth_check']
     meta = json.loads(clip_file(o, 'record').read_text())
-    zz = np.load(clip_file(o, depth_key()))   # the depth the poses used (rest rows: depth_lag leaves them as recorded unless configured)
+    zz = np.load(clip_file(o, 'depth_lag'))
     scale, n = float(zz['scale_m_per_unit']), len(zz['rows'])
     mot = sorted({int(k) for ix in (meta.get('motion_review') or {}).get('clip_indices', []) for k in ix})
     ks = [k for k in range(n) if k > (mot[-1] if mot else -1)][-dc_['frames']:]
@@ -322,12 +309,10 @@ def depth_vs_plane(o, plane):
 
 
 def depth_diagnosis(clips):
-    """Per calibration and camera: raw table depth error against the board plane, pooled over the rest rows of every hand-throw clip. The
-    median range error is the depth correction of that camera and calibration."""
+    """Per calibration and camera: the table depth error against the board plane, pooled over the rest rows of every clip. The median range
+    error is the depth correction of that camera and calibration."""
     planes, per = {}, {}
     for C in clips:
-        if C['rec']['motion'] != 'hand throw':
-            continue
         if C['run'] not in planes:
             planes[C['run']] = board_plane(path(CFG['paths']['data']) / C['run'])
         r = depth_vs_plane(C['o'], planes[C['run']])
@@ -418,18 +403,17 @@ def correction_checks(clips, corrected, planes):
 
 
 def analyse_checks(clips, dd, checks):
-    """Analyse checks of the hand throws with a left pose (thresholds: checks in the config; with the right camera not posed its parts say so
-    and the left/right distance is not checked): slide rows rejected by the plausibility tests per camera; accepted
-    left-camera slide rows left for the friction stage (friction.min_slide_samples); the resting box centre above the board plane after the depth
-    correction (correction_checks); the left/right distance at rest after the correction; and whether the left-camera slide speed (local fits on
-    accepted rows) only falls, from its largest rise between neighbouring accepted slide rows; for proposed entries (overview --propose) the
-    left pose's lowest corner at the first slide rows against the resting table height (the proposed landing checked after the poses). Tray
-    clips with tray masks: the share of rows with a tray floor plane per camera."""
+    """Analyse checks of the throws with a left pose (thresholds: checks in the config; with the right camera not posed its parts say so and
+    the left/right distance is not checked): slide rows rejected by the plausibility tests per camera; accepted left-camera slide rows left for
+    the friction stage (friction.min_slide_samples); the resting object centre above the board plane after the depth correction
+    (correction_checks); the left/right distance at rest after the correction; whether the left-camera slide speed (local fits on accepted
+    rows) only falls, from its largest rise between neighbouring accepted slide rows; and for proposed entries (overview --propose) the left
+    pose's lowest corner at the first slide rows against the resting table height (the proposed landing checked after the poses)."""
     from common import check
     K, need = CFG['checks'], CFG['friction']['min_slide_samples']
     heights, out = {(h['clip'], h['camera']): h['after_mm'] for h in checks['rest_height']}, []
     for C in clips:
-        if C['rec']['motion'] != 'hand throw' or 'FP-L' not in C['methods']:   # the left camera's checks need only the left pose
+        if 'FP-L' not in C['methods']:   # the left camera's checks need only the left pose
             continue
         clip, ph, mL = C['rec']['clip'], C['phase'], C['methods']['FP-L']
         look = f"{rel(clip_file(C['o'], 'analysis_check'))} (analyse --plot)"
@@ -473,153 +457,25 @@ def analyse_checks(clips, dd, checks):
         out.append(check('left-camera slide speed only falls', rise is None or rise <= K['slide_speed_rise_m_s'],
                          f'largest rise {rise:+.3f} m/s between neighbouring rows ({len(sp)} slide speeds, {sp[0]:.2f} -> {sp[-1]:.2f} m/s)' if rise is not None
                          else f'not checked ({len(sp)} slide speed)', f"no rise above {K['slide_speed_rise_m_s']:g} m/s", look, clip, x=rise))
-    for C in clips:
-        if 'tray_planes' in C:   # tray clips with tray masks: rows whose depth gave a tray floor plane, per camera
-            share = C['tray_planes']
-            out.append(check('rows with a tray floor plane', bool(share) and min(share.values()) >= K['tray_plane_rows'],
-                             ', '.join(f'{v} {100 * s:.0f}%' for v, s in share.items()) or 'none (no tray masks or no depth shift)', f"at least {100 * K['tray_plane_rows']:g}% per camera",
-                             f"{rel(clip_file(C['o'], 'tray_check'))} (analyse --plot)", C['rec']['clip'], x=share))
     return out
 
 
-def stored_shifts(dd):
-    """Without hand throws in the analysed sets there is no depth diagnosis; the shifts then come from the depth_correction.json named by
-    analysis.depth_correction_from (read only), recorded in dd['shifts_from']."""
-    f = CFG['analysis'].get('depth_correction_from')
-    if dd['shifts_mm'] or not f:
-        return dd
-    shifts = json.loads(path(f).read_text())['model']['shifts_mm']
-    return dict(dd, shifts_mm={tuple(k.split()): float(v) for k, v in shifts.items()}, shifts_from=rel(path(f)))
-
-
-def tray_planes(C, shifts):
-    """Tray clips with tray masks: the tray floor per row and camera (poses.tray_plane, settings friction.tray.plane; the depth points moved by
-    the camera's depth shift, as the box), written as CLIP_FILES tray_planes. Returns per camera the share of rows with a plane."""
-    from poses import tray_plane
-    P, out = CFG['friction']['tray']['plane'], {}
-    dz = np.load(clip_file(C['o'], depth_key()))
-    cal = (C['cal'] or '')[:8]
-    for v in VIEWS:
-        if not clip_file(C['o'], 'tray_masks', v).exists() or (cal, v) not in shifts:
-            continue
-        unpack = lambda key: np.unpackbits(np.load(clip_file(C['o'], key, v))['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640).astype(bool)
-        tray, box = unpack('tray_masks'), unpack('masks')
-        depth = dz[v].astype(np.float32) * float(dz['scale_m_per_unit'])
-        K, W = np.array(C['meta']['cameras'][v]['K'], float), np.array(C['meta']['cameras'][v]['W'], float)
-        n = C['n']
-        rec = dict(normal=np.full((n, 3), np.nan), d_m=np.full(n, np.nan), centroid=np.full((n, 3), np.nan), axis=np.full((n, 3), np.nan),
-                   axis_ratio=np.full(n, np.nan), extent=np.full((n, 4), np.nan), sigma_mm=np.full(n, np.nan), points=np.zeros(n, int), inliers=np.zeros(n, int))
-        for k in range(n):
-            r = tray_plane(tray[k], box[k], depth[k], K, W, shifts[(cal, v)], P, seed=k)
-            for key, x in r.items():
-                rec[key][k] = x
-        valid = np.isfinite(rec['d_m'])
-        tilt = np.degrees(np.arccos(np.clip(rec['normal'][:, 2], -1, 1)))
-        np.savez_compressed(clip_file(C['o'], 'tray_planes', v, make=True), rows=C['rows'], capture_s=C['tL'] if v == 'left' else C['tR'], valid=valid,
-                            tilt_deg=tilt, shift_mm=np.array(shifts[(cal, v)]), settings=np.array(json.dumps(P)), **rec,
-                            note=np.array('base frame (z up); tray floor plane normal . x = d_m from the depth inside the tray mask (box excluded), points moved toward '
-                                          'the camera by shift_mm; centroid / axis = footprint of the tray and box masks on that plane (axis toward the handle side)'))
-        out[v] = round(float(valid.mean()), 3)
-    return out
-
-
-def analyse_all(records):
-    """The analysis stage for every clip with estimates: plausibility, velocities, symmetry resolution, depth diagnosis and correction (shifts
-    from analysis.depth_correction_from when the sets hold no hand throw), and the tray floor of tray clips with tray masks. Writes the resolved
-    and corrected series (and tray planes) into each clip's analysis/; returns the clips, the depth diagnosis and the correction checks."""
+def analyse_all(records, write=True):
+    """The analysis stage for every clip with estimates: plausibility, velocities, symmetry resolution, depth diagnosis and correction. With
+    `write` the resolved and corrected series go into each clip's analysis/ (the friction stage reads the corrected ones); without it (the
+    reports) nothing is written. Returns the clips, the depth diagnosis and the correction checks."""
     clips = analyse([c for c in (load_clip(r) for r in records) if c is not None])
     for C in clips:
         postprocess(C)
-        save_resolved(C)
-    dd = stored_shifts(depth_diagnosis(clips))
-    corrected = {C['rec']['clip']: correct_depth(C, dd['shifts_mm']) for C in clips}
-    for C in clips:
-        if C['rec']['motion'] in ('robot tray', 'hand-held dustpan') and any(clip_file(C['o'], 'tray_masks', v).exists() for v in VIEWS):
-            C['tray_planes'] = tray_planes(C, dd['shifts_mm'])
-    hand = [C for C in clips if C['rec']['motion'] == 'hand throw']
-    return clips, dd, correction_checks(hand, corrected, dd['planes'])
+        if write:
+            save_resolved(C)
+    dd = depth_diagnosis(clips)
+    corrected = {C['rec']['clip']: correct_depth(C, dd['shifts_mm'], write=write) for C in clips}
+    return clips, dd, correction_checks(clips, corrected, dd['planes'])
 
 
-# --------------------------------------------------------------------------------------------------------------------- robot accuracy check
-def robot_check(shifts=None):
-    """collection224 run4: box held in the gripper, every row. Box poses of each camera against the robot end-effector pose (obs/ee_matrix)
-    interpolated to that camera's capture time on the host clock: relative motion errors (no fitted transform), residual of one fitted
-    gripper-to-box transform, left vs right, and the held box height above the table. `shifts` = depth correction applied first, or None."""
-    import h5py, yaml
-    from scipy.spatial.transform import Rotation, Slerp
-    rc = CFG['robot_check']
-    if 'collection224_robot' not in CFG['clip_sets']:
-        return dict(status='not evaluated: the config in use has no collection224_robot clip set')
-    o = path(CFG['clip_sets']['collection224_robot']['folder']) / rc['clip']
-    if not clip_file(o, 'poses', 'left').exists():
-        return dict(status='not evaluated: no FoundationPose output for the robot clip')
-    meta = json.loads(clip_file(o, 'record').read_text())
-    cal = (meta.get('calibration_id') or '')[:8]
-    if shifts and any((cal, v) not in shifts for v in VIEWS):   # the analysed sets gave no depth shift for the robot clip's calibration (other day)
-        return dict(status=f'not evaluated with the correction: the analysed sets have no depth shift for the robot clip\'s calibration {cal}')
-    z = np.load(clip_file(o, 'images'))
-    tL, tR = z['times'], z['right_capture_s']
-    W = {v: np.array(meta['cameras'][v]['W']) for v in VIEWS}
-    with h5py.File(path(rc['source']) / 'trajectory.hdf5', 'r') as h:
-        s0 = float(h['timestamps/step_start'][0])
-        tread, tstep = h['timestamps/robot_read_time'][()] - s0, h['timestamps/step_start'][()] - s0
-        E = h['obs/ee_matrix'][()].reshape(-1, 4, 4)
-    u = np.r_[True, np.diff(tread) > 0]
-    tu, Eu = tread[u], E[u]
-    sl = Slerp(tu, Rotation.from_matrix(Eu[:, :3, :3]))
-
-    def ee_at(t):
-        t = np.clip(np.asarray(t, float), tu[0], tu[-1])
-        T = np.tile(np.eye(4), (len(t), 1, 1))
-        T[:, :3, :3] = sl(t).as_matrix()
-        for k in range(3):
-            T[:, k, 3] = np.interp(t, tu, Eu[:, k, 3])
-        return T
-    pl = board_plane(path(CFG['paths']['data']) / rc['table_from'])
-    x0, y0 = rc['table_point_xy_m']
-    table_mm = float((pl['d'] - pl['normal'][0] * x0 - pl['normal'][1] * y0) / pl['normal'][2]) * 1000
-    res, S = dict(rows=int(len(tL)), series={}), {}
-    EXT = np.array(object_of('collection224_robot')['mesh_extents_m'])
-    for v in VIEWS:
-        name = f'FP-{v[0].upper()}'
-        q = np.load(clip_file(o, 'poses', v))
-        ok = q['selected'].astype(bool) & q['completed'].astype(bool) & np.isfinite(q['poses_cam']).all((1, 2))
-        ks = np.flatnonzero(ok)
-        tt = (tL if v == 'left' else tR)[ks]
-        Tb = np.einsum('ij,njk->nik', W[v], q['poses_cam'][ks])
-        if shifts:
-            Tb[:, :3, 3] = shift_positions(Tb[:, :3, 3], W[v][:3, 3], shifts[((meta.get('calibration_id') or '')[:8], v)])
-        Te = ee_at(tt)
-        Rb = Tb[:, :3, :3]
-        ref = Rb[int(np.argmin([sum(rot_angle_deg(A_, B) for B in Rb) for A_ in Rb]))]
-        for _ in range(3):
-            Rr = np.stack([d2_resolve(R, ref)[0] for R in Rb])
-            ref = chordal_mean(Rr)
-        pb, pe, Re = Tb[:, :3, 3], Te[:, :3, 3], Te[:, :3, :3]
-        S[name] = dict(ks=ks, pb=pb, Rr=Rr, t=tt)
-        n = len(ks)
-        cons_t, all_r, all_t = [], [], []
-        for i in range(n):
-            for j in range(i + 1, n):
-                ae, ab = rot_angle_deg(Re[i], Re[j]), rot_angle_deg(Rr[i], Rr[j])
-                et = float(np.linalg.norm((pb[j] - pb[i]) - (pe[j] - pe[i])) * 1000)
-                all_r.append(abs(ab - ae))
-                if ae < 1.0:
-                    all_t.append(et)
-                    if j == i + 1:
-                        cons_t.append(et)
-        x = np.stack([Re[i].T @ (pb[i] - pe[i]) for i in range(n)]).mean(0)
-        rp = np.array([np.linalg.norm(pb[i] - (pe[i] + Re[i] @ x)) for i in range(n)]) * 1000
-        zl = np.array([pb[i][2] - float(np.abs(Rr[i][2, :]) @ EXT) / 2 for i in range(n)])
-        hold = zl[(tt >= rc['hold_s'][0]) & (tt <= rc['hold_s'][1])]
-        res['series'][name] = dict(poses=n, relative_translation_err_mm=summary(all_t), relative_rotation_err_deg=summary(all_r),
-                                   consecutive_translation_err_mm=summary(cons_t), fit_rms_mm=round(float(np.sqrt(np.mean(rp ** 2))), 2),
-                                   height_above_board_plane_hold_mm=round(float(np.median(hold)) * 1000 - table_mm, 1) if len(hold) else None)
-    a, b = S.get('FP-L'), S.get('FP-R')
-    common = np.intersect1d(a['ks'], b['ks'])
-    d = [np.linalg.norm(a['pb'][int(np.flatnonzero(a['ks'] == k)[0])] - b['pb'][int(np.flatnonzero(b['ks'] == k)[0])]) * 1000 for k in common]
-    res['left_vs_right_mm'] = summary(d)
-    zg = E[(tstep >= rc['grasp_s'][0]) & (tstep <= rc['grasp_s'][1]), 2, 3]
-    zh = E[(tstep >= rc['hold_s'][0]) & (tstep <= rc['hold_s'][1]), 2, 3]
-    res['tcp_rise_since_grasp_mm'] = round(float(np.median(zh) - np.median(zg)) * 1000, 1)
-    return res
+def depth_record(dd, checks):
+    """depth_correction.json: the correction (one range shift per camera and calibration) and what it changes."""
+    return dict(model=dict(kind='constant range shift along the line of sight', shifts_mm={f'{c} {v}': s for (c, v), s in sorted(dd['shifts_mm'].items())}),
+                inputs=dict(depth=CLIP_FILES['depth_lag'], poses=CLIP_FILES['poses'], depth_lag_values=CFG['depth_lag'].get('values')),
+                by_day_camera=dd['by_day_camera'], planes=dd['planes'], **checks)
