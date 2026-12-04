@@ -1,10 +1,12 @@
 # Perception pipeline settings (the only settings file). Paths are relative to Perception/.
 # Frames: world = robot base (z up), metres; times in seconds since the first trajectory row (step_start) of the recording.
 # FoundationPose poses are object-in-own-camera; input.json cameras[view].W is base_from_camera. Exposure settings are in 100 us units.
+# The method: the pose from colour and depth (FoundationPose register per frame) with two corrections, the depth-colour gap (depth_lag) and
+# the row time of the rolling shutter (friction.row_time_ms_per_row). Both are measured, not guessed.
 
 paths:
   data: data                      # raw recordings data/<collectionNNN>/<run> (read-only)
-  inputs: results/inputs          # capture_settings.json (all runs) and one <clip set>.json selection per clip set
+  capture_settings: results/inputs/capture_settings.json   # exposure and gain of every recording (not saved in the recordings)
   clips: results/clips            # <clip set>/<clip>/: input.json + prepare/, poses/, analysis/ (layout: scripts/common.py CLIP_FILES; each clip set names its folder below)
   analysis: results/analysis      # default --out of analyse: depth_correction.json (the analysis summary), read by report friction (--analysis)
   friction: results/friction      # default --out of friction / report friction
@@ -13,7 +15,7 @@ paths:
   sysid_scripts: ../SysID/scripts # optimizers.py (EKI, CEM) used by scripts/video_sysid.py
   gpu_lock: /tmp/sia_perception_gpu.lock   # shared lock of every GPU job on this machine (not a pipeline file)
 
-assets:
+assets:                             # the default object, the butter box (a clip set may name another object, see clip_sets.collection232_run18)
   mesh: assets/libero_butter_s0.01/libero_butter_visual.obj   # LIBERO butter visual mesh in metres (OBJ units x 0.01), origin at its bounding-box centre
   mesh_extents_m: [0.10330136, 0.05282638, 0.02393628]        # that mesh's bounding box (x long, y middle, z short)
   box_dimensions_m: [0.09623377402917657, 0.047341078981755824, 0.026]   # the real butter box = the simulator box
@@ -24,49 +26,71 @@ containers:
   workspace: /workspace/Perception     # Perception/ inside the SIMPLE container
   python_env: LD_LIBRARY_PATH=/usr/lib:/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64   # environment of the FoundationPose call
 
-# Reviewed clip selections. Each set: selection JSON (format in scripts/clips.py), capture-settings records checked against it, and the folder
-# holding one sub-folder per prepared clip (named like the clip).
+# Clip sets. Each: selection JSON (format in scripts/clips.py; results/inputs/<set>.json), the folder holding one sub-folder per prepared clip
+# (named like the clip), and optionally the object filmed (default: assets, the butter box).
 clip_sets:
-  collection226_228:
-    selection: results/inputs/collection226_228.json
-    capture_settings: [results/inputs/capture_settings.json]
-    folder: results/clips/collection226_228
-  collection221_223:
-    selection: results/inputs/collection221_223.json
-    capture_settings: [results/inputs/capture_settings.json]
-    folder: results/clips/collection221_223
-  collection224_robot:              # robot accuracy check only (box held in the gripper); not a throw set
-    selection: results/inputs/collection224_robot.json
-    capture_settings: [results/inputs/capture_settings.json]
-    folder: results/clips/collection224_robot
+  collection232_run16:              # white sheet, box (20 throws)
+    selection: results/inputs/collection232_run16.json
+    folder: results/clips/collection232_run16
+  collection232_run18:              # white sheet, the can (12 throws)
+    selection: results/inputs/collection232_run18.json
+    folder: results/clips/collection232_run18
+    object:                         # the can: the asset's own frame (axis of symmetry = mesh y), an upright cylinder in the simulator (scripts/video_sysid.py box.shape)
+      name: can
+      mesh: assets/libero_tomato_sauce_s0.01/textured.obj     # LIBERO tomato sauce at scale 0.01 (asset.json next to it: radius 0.03083 m, height 0.08285 m, axis y)
+      mesh_extents_m: [0.0664698, 0.08284671, 0.07019821]     # the mesh's bounding box in its frame
+      dimensions_m: [0.06166, 0.08285, 0.06166]               # the can in the mesh frame: diameter, height (axis y), diameter
+      shape: {kind: cylinder, radius_m: 0.03083, height_m: 0.08285}
+  collection231:                    # tablecloth, box, four throw directions (runs 1-5, 64 throws)
+    selection: results/inputs/collection231.json
+    folder: results/clips/collection231
+  collection229:                    # tablecloth, box, five depth-sensor settings (runs 10-14, 33 throws)
+    selection: results/inputs/collection229.json
+    folder: results/clips/collection229
+  trays:                            # the box on the dustpan tray, held by the robot (tray...) and by hand (dust...), collections 226-228 (2026-11-19/20): whole tilting
+    selection: results/inputs/trays.json            # motions, left camera posed. Tray clips keep their recorded depth (no gap correction on a tray) and get their
+    folder: results/clips/trays                     # depth shift from analysis.depth_correction_from
+  # The earlier sessions (results/clips/collection226_228, collection221_223; selections in results/inputs) hold poses registered on the recorded
+  # depth, which this pipeline no longer reads; to use them add the set here, paste their gap values (git: this file before 2026-12-04) and run
+  # correct + poses.
 
 prepare:
-  long_clip_s: 2.5                  # clips longer than this are prepared as given, with a note (no upper bound)
   depth_scale_m_per_unit: 0.001     # ASSUMED from the earlier live SDK readback; not saved with the recordings
   depth_offset_limit_ms: 40         # a depth frame whose capture differs from its colour frame by more is zeroed (missing)
-  depth_frame_shift: {left: 0, right: 0}   # per camera: a row's depth is this camera's depth frame k captures later (colour, row and time unchanged; frame never saved or past the end: no depth)
   sam2_checkpoint: checkpoints/sam2.1_hiera_tiny.pt
   sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml   # inside the sam2 package
   sam2_offload_state_from_frames: 32
-  sam2_chunk_frames: 150            # longer clips are propagated in chunks of this many rows (SAM2 keeps every frame in memory, about 12 MB each)
+  sam2_chunk_frames: 150            # longer clips (the tray clips) are propagated in chunks of this many rows (SAM2 keeps every frame in memory, about 12 MB each)
 
-depth_lag:                          # lag correction of the depth (scripts/depth_lag.py); off = every result stored before 2026-11-29, unchanged. On: `correct` writes
-                                    # prepare/depth_lag.npz next to prepare/depth.npz, poses register on it into poses/<view>_lag.npz (rows whose depth did not
-                                    # change keep their as-recorded pose) and analyse / friction read those poses. One method for both cameras: optionally the
-                                    # camera's depth frame frame_shift captures later, then the depth around the box moved by its image displacement over the lag
-                                    # (lag_ms x velocity, minus const_mm along the motion), each moved value scaled to keep its height above the table.
-  enabled: true                     # on by default since 2026-11-29 (results/tests/table_pixels: without it the right camera's depth-based position is 10-24 mm behind the box and friction 0.03-0.07 too high); a recording needs its measured values below, see `pipeline.py lag`
-  method: height_preserving         # or plain: the image shift at fixed depth values of the earlier tests (lowers points on a camera looking steeply down)
+depth_lag:                          # the depth-colour gap (scripts/depth_lag.py): the depth image shows the box where it was a few ms earlier. `correct` writes
+                                    # prepare/depth_lag.npz next to prepare/depth.npz, poses register on it, analyse / friction read those poses. One method for both
+                                    # cameras: optionally the camera's depth frame frame_shift captures later, then the depth around the box moved by its image
+                                    # displacement over the lag (lag_ms x velocity, minus const_mm along the motion), each moved value scaled to keep its height above the table.
   phases: [flight, slide]           # rows corrected; rest and pre-release rows keep their recorded depth (the box is still, or not fitted)
   min_speed_m_s: 0.15               # the constant part applies, and the lag is measured, above this box speed
   region_px: 15                     # pixels around the box mask (and its shifted copy) that are moved
   model: {left: two_part, right: time}   # `lag` proposes, per camera: time = the median lag; two_part = time part + constant part of along = a + b speed
-                                    # (time instead when the constant is under twice its standard error; the versions of results/tests/depth_exposure)
-  values: {}                        # per camera {frame_shift: frames, lag_ms: ms, const_mm: mm}, keyed by clip, run (collection/run) or clip set (first match);
-                                    # a camera without values keeps its recorded depth. `pipeline.py lag --sets NAME` measures them and prints this block
+                                    # (time instead when the constant is under twice its standard error)
+  values:                           # per camera {frame_shift: frames, lag_ms: ms, const_mm: mm}, keyed by clip, run (collection/run) or clip set (first match). Measured
+                                    # with `pipeline.py lag --sets NAME` (paste its printed block); a throw without values stops `correct`. `recorded` = explicit opt-out,
+                                    # the recorded depth is kept. Where each value comes from: results/tests/_worker_logs/cleanup_2026-12-02.log.
+    collection232/run16: {left: {frame_shift: 0, lag_ms: 8.94, const_mm: 4.92}, right: {frame_shift: 0, lag_ms: 12.73, const_mm: 0.0}}
+    collection232/run18: {left: {frame_shift: 0, lag_ms: 10.51, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 9.36, const_mm: 0.0}}
+    collection231/run1: {left: {frame_shift: 0, lag_ms: 5.38, const_mm: -1.47}, right: {frame_shift: 0, lag_ms: 14.07, const_mm: 0.0}}
+    collection231/run2: {left: {frame_shift: 0, lag_ms: 6.79, const_mm: 0.0}, right: {frame_shift: 1, lag_ms: -13.13, const_mm: 0.0}}
+    collection231/run3: {left: {frame_shift: 0, lag_ms: 9.02, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 16.61, const_mm: 0.0}}
+    collection231/run4: {left: {frame_shift: 0, lag_ms: 8.31, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 14.07, const_mm: 0.0}}
+    collection231/run5: {left: {frame_shift: 0, lag_ms: 6.15, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 11.84, const_mm: 0.0}}
+    collection229/run10: {left: {frame_shift: 0, lag_ms: 10.26, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 16.09, const_mm: 0.0}}
+    collection229/run11: {left: {frame_shift: 0, lag_ms: 8.48, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 12.31, const_mm: 0.0}}
+    collection229/run12: {left: {frame_shift: 0, lag_ms: 14.75, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 29.01, const_mm: 0.0}}
+    collection229/run13: {left: {frame_shift: 0, lag_ms: 10.65, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 15.7, const_mm: 0.0}}
+    collection229/run14: {left: {frame_shift: 0, lag_ms: 9.23, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 12.56, const_mm: 0.0}}
+                                    # the stored collection229 corrected depth and poses were made with per-throw leave-one-out values (the record in each clip's
+                                    # prepare/depth_lag.npz), not with these run medians; rerunning `correct` there would change them
 
-propose:                           # overview --propose: the throws of a hand-throw recording as a proposed selection (scripts/propose.py); chosen 2026-11-22 on two
-                                    # recordings (collection226/run1, collection223/run6) and checked on the 50 hand-selected throws of 16 recordings
+propose:                           # overview --propose: the throws of a hand-throw recording as a proposed selection (scripts/propose.py); chosen on two recordings
+                                    # (collection226/run1, collection223/run6) and checked on the 50 hand-selected throws of 16 recordings
   scale: 0.5                        # the CPU scan (background, rests) works at half resolution
   background_every: 8               # background = per-pixel median of every n-th frame, each scaled to the recording's median brightness
   foreground_level: 14              # colour difference to the background that counts as foreground (0-255): a resting box differs by 19-87, table noise 4-12
@@ -79,7 +103,7 @@ propose:                           # overview --propose: the throws of a hand-th
   rest_spacing_mm: 10               # a rest within this of a recent one is the same resting box seen again
   scene_presence: 0.75              # a rest is a scene detail when its place is foreground in at least this share of the rows between it and a neighbouring rest
                                     # within rest_spacing_mm (the box leaves the place between two throws): 0.90-1.00 at the scene detail of collection226/run1,
-                                    # 0.16-0.42 between real box rests near each other in collection221/run4 and collection227/run3 (2026-11-22)
+                                    # 0.16-0.42 between real box rests near each other in collection221/run4 and collection227/run3
   track_back_s: 1.0                 # SAM2 tracks each resting box backwards this far (hand labels: seed to landing at most 0.77 s, then a slide of about 0.27 s)
   throw_travel_px: 40               # a throw: the box travelled at least this far before the rest (left camera, full resolution) ...
   throw_speed_px_s: 400             # ... at least this fast between two captures
@@ -95,12 +119,11 @@ propose:                           # overview --propose: the throws of a hand-th
   cameras_gap_mm: 20                # the two camera rays to the resting box pass at most this far apart
   end_margin_s: 0.4                 # window end = the rest + this (earlier if the box moves again)
 
-poses:                              # FoundationPose register: one independent registration per row and camera from its SAM2 mask
-  views: [left, right]              # cameras registered (every stored run: both)
+poses:                              # FoundationPose register: one independent registration per row and camera from its SAM2 mask and the gap-corrected depth
+  views: [left, right]              # cameras registered
   threads: 4
   seed: 0
   timeout_s: 3600                   # per container call; the call is killed (process group) when it runs over, still holding the GPU lock
-  table_filter: {enabled: false, margin_mm: 8, min_pixels: 300}   # on: mask pixels < margin_mm above the clip's own raw table plane are dropped before FoundationPose (poses.table_filter); off = every stored run
 
 analysis:
   gap_ms: 90                        # capture gap of one camera that splits fit and jump segments
@@ -108,92 +131,82 @@ analysis:
   jump_base_mm: 15                  # position jump test: tolerance 0.5 a_max dt1 dt2 + this
   a_max_m_s2: {rest: 0.0, slide: 10.0, flight: 9.81, pre_release: 30.0, moving: 20.0}   # moving (tray clips): the box on a moving tray, a priori 2 g
   rot_jump_rest_deg: 10             # rotation jump at rest (both neighbours, after D2 resolution)
-  flat_tilt_deg: 2.8647889756541165 # 0.05 rad (the rotation weight of the friction fit): "flat" at rest
+  depth_correction_from: results/inputs/depth_correction_week7.json   # depth shifts of calibrations without analysed hand throws (the tray clips' recordings), read only
+  flat_tilt_deg: 2.8647889756541165 # 0.05 rad: "flat" at rest
   velocity_fits: [[5, 2], [3, 1]]   # local polynomial fits [samples, order] on accepted samples, first that fits
-  depth_correction_from: null       # sets without hand throws (no depth diagnosis): depth_correction.json whose shifts to use (read only)
-  depth_check:                      # raw table depth vs the calibrated board plane (rest rows, box and > 60 mm off-plane pixels excluded)
+  depth_check:                      # table depth vs the calibrated board plane (rest rows, box and > 60 mm off-plane pixels excluded)
     pixel_step: 4
     frames: 6
     box_margin_px: 25
 
 checks:                             # stage checks: OK / WARNING lines at the end of each stage; a WARNING never stops a stage or changes a result.
-                                    # Thresholds from the stored data (2026-11-22): 24 source recordings, 61 clips, 50 hand throws, 19 friction fits
+                                    # Thresholds from the stored data: 24 source recordings, 61 clips, 50 hand throws, 19 friction fits (2026-11-22), unless said otherwise
   frames_lost_share: 0.175          # overview, per camera: frames the sensor made but the recording never saved; all lose 13-18% (camera faster than the loop); p95 0.173
   capture_gap_ms: 230               # overview, per camera: longest gap between saved captures; median 134 ms, p95 230 ms, max 235 ms
   empty_mask_rows: 0                # prepare, per camera: rows with an empty mask; none in the 61 stored clips
   mask_area_ratio: 1.53             # prepare: largest area ratio of neighbouring masks while the box is still or sliding; median 1.06, p95 1.53 (54 clips)
-  table_px_share_rest: {left: 0.16, right: 0.24}   # prepare: rest mask pixels < poses.table_filter.margin_mm above the clip's own table; p95 per camera (51 clips)
-  proposal_track_px: 15             # prepare, proposed entries: largest centroid gap between the masks and the proposal's backward SAM2 track; a priori 2026-11-22 (about a third of the box)
-  tray_mask_area_ratio: 1.25        # prepare, tray clips: largest tray-mask area ratio of neighbouring rows; set a priori 2026-11-22 (no stored tray masks): the tray covers thousands of pixels and turns little in 40 ms
-  tray_plane_rows: 0.9               # analyse, tray clips: share of rows with a tray floor plane per camera; a priori 2026-11-22 (no stored tray planes)
-  tray_valid_share: 0.9              # friction trays: share of accepted box samples on the tray floor and inside the tray; a priori
-  tray_tilt_diff_deg: 3.0            # friction trays: median |camera - robot| tray tilt at the best lag, robot-held clips; a priori (tried on tray96_c228r1_whole: 2.3 deg at no lag)
-  tray_in_gripper_deg: 3.0           # friction trays: p90 of the camera floor normal in the gripper frame against the grasp normal; a priori
-  tray_onset_bracket_s: 0.2          # friction trays: width of a slip onset bracket (last sample at rest .. first clearly moving); a priori
+  table_depth_margin_mm: 8          # prepare check and depth check image: a mask pixel less than this above the clip's own table plane is "at table depth"
+                                    # (plane residual sigma 2.0-3.5 mm, top face of a resting box 21-28 mm above it)
+  table_px_share_rest: {left: 0.16, right: 0.24}   # prepare: rest mask pixels at table depth; p95 per camera (51 clips)
+  proposal_track_px: 15             # prepare, proposed entries: largest centroid gap between the masks and the proposal's backward SAM2 track; a priori (about a third of the box)
+  tray_mask_area_ratio: 1.25        # prepare, tray clips: largest tray-mask area ratio of neighbouring rows; a priori 2026-11-22 (no stored tray masks then)
+  tray_plane_rows: 0.9              # analyse, tray clips: share of rows with a tray floor plane per camera; a priori 2026-11-22
+  tray_valid_share: 0.9             # friction trays: share of accepted box samples on the tray floor and inside the tray; a priori
+  tray_tilt_diff_deg: 3.0           # friction trays: median |camera - robot| tray tilt at the best lag, robot-held clips; a priori (tried on tray96_c228r1)
+  tray_in_gripper_deg: 3.0          # friction trays: p90 of the camera floor normal in the gripper frame against the grasp normal; a priori
+  tray_onset_bracket_s: 0.2         # friction trays: width of a slip onset bracket (last sample at rest .. first clearly moving); a priori
   lag_table_share_rise: 0.02        # correct, per camera: the median share of the box mask at table depth on fast slide rows may rise by at most this; a priori
   lag_rows_without_depth: 2         # correct, per clip and camera: flight / slide rows left without depth by the frame shift (shifted frame never saved); a priori
                                     # (collection229 setting A, right +1 frame: 8 rows in 8 throws)
   rows_without_pose: 0              # poses, per camera: rows without a pose; none in the 61 stored clips
-  below_table_rest_mm: 6.3          # poses: lowest box corner under the clip's own raw table plane at rest; p5 of the per-clip lowest corners is -6.3 mm
+  below_table_rest_mm: 6.3          # poses: lowest box corner under the clip's own table plane at rest; p5 of the per-clip lowest corners is -6.3 mm
   slide_rows_rejected: {left: 1, right: 3}         # analyse, per camera: slide rows rejected by the plausibility tests; p95 per camera (50 throws)
   rest_height_mm: [5.7, 12.3]       # analyse: resting box centre above the board plane after the depth correction; middle 95% of the stored throws, median 10.0
   lr_distance_rest_mm: 5.8          # analyse: median left/right distance at rest after the depth correction; p95 of the stored throws (median 3.8)
   slide_speed_rise_m_s: 0.16        # analyse: largest rise of the left-camera slide speed between neighbouring rows; p95 of the stored throws (median 0.01)
   fit_rms_position_mm: 2.9          # friction, per throw: fit position RMS; p95 of the 69 throws of the stored EKI fits (the CEM throws: median 5 mm)
-  fit_rms_rotation_deg: 4.3         # friction, per throw: fit rotation RMS; p95 of the same EKI throws
+  fit_rms_rotation_deg: 4.3         # friction, per throw: fit rotation RMS; p95 of the same EKI throws (the rotation is not fitted: WARNINGs expected)
   eki_cem_friction_difference: 0.03 # friction: the two first-pass pairs (15 throws) differ by at most 0.030; pairs of 2-5 throws by 0.02-0.37
   eki_cem_cost_ratio: 2.0           # friction: the stored pairs split into 1.4-1.9x and 2.6-5.8x, CEM never lower; above 2x the higher-cost search fell short
   fit_vs_deceleration: 0.1          # friction: first-pass fits lie within 0.063 of the median deceleration estimate of their throws; 2-5 throw fits up to 0.28
-  cameras_friction_difference: 0.015   # friction, cameras: both: left minus right of the same fit; the depth-free fits of collection231 agree within 0.01-0.02 (shutter_depth)
-  border_rows: 0                    # friction plan, border_check: rows of a usable throw's window with the box on the image border, per camera (11 right-camera throws of collection231 had some)
-  landing_rows: 0                   # friction plan, landing: slide rows above the landing height in a usable throw (the slide label then starts in the flight)
+  cameras_friction_difference: 0.015   # friction: left minus right of the same fit; the depth-free fits of collection231 agree within 0.01-0.02
+  border_rows: 0                    # friction plan: rows of a usable throw's window with the box on the image border, per camera (11 right-camera throws of collection231 had some)
   two_view_fallback_share: 0.2      # friction plan, positions two_view: share of a throw's window rows without both cameras (right camera 5-14 ms behind the left: usually 0)
-  row_time_shift_ms: 18             # friction, row_time_ms_per_row: the largest shift it applies (0.0685 ms per row x 240 rows = 16.4 ms); more than this is not a shutter
-  heldout_travel_pct: 8.0           # friction forecast, heldout leave_one_out: mean |error| of the predicted sliding distance; 4.0 % for depth-free positions, 5.2 % depth-based (stop_prediction)
+  row_time_shift_ms: 18             # friction: the largest shift the row time applies (0.0685 ms per row x 240 rows = 16.4 ms); more than this is not a shutter
+  heldout_travel_pct: 8.0           # friction predict, stop prediction (leave one throw out): mean |error| of the predicted stop in % of the slide distance; 2.2-2.3 % on the
+                                    # white sheet with 5 start frames, 4-5 % on the tablecloth with 3
+  mid_slide_pct: 20.0               # friction predict, mid-slide test: mean |error| of the stop in % of the remaining distance; a priori (four throw-cameras gave 0.2-14 %)
 
-depth_correction:                   # each pose moved toward its own camera by one range per camera and calibration (median table range error)
-  kind: constant range shift along the line of sight
-
-robot_check:                        # collection224 run4, box held in the gripper, every row
-  clip: robot_c224r4
-  source: data/_excluded/collection224/run4      # read in place
-  table_from: collection223/run11                # same calibration and day: board plane for the absolute height
-  table_point_xy_m: [0.49, 0.013]                # base-frame point under the held box where that plane height is taken
-  grasp_s: [11.95, 12.37]                        # fingers closed on the box standing on the table
-  hold_s: [23.29, 24.30]                         # final static hold before the fingers open
-
-friction:                           # box on the table from hand throws (slide + rest), SIMPLE through scripts/video_sysid.py
+friction:                           # the object on the table from hand throws (slide + rest), SIMPLE through scripts/video_sysid.py; the box on the tray (tray)
   vertical: board_plane             # gravity: board_plane = perpendicular to the recording's calibration board plane (the table; what the throw fits use), base_z = -z of
                                     # the robot base. The two differ by 1.28-1.32 deg in all 4 calibrations and no level measurement exists; the tray friction
                                     # uncertainties carry that angle. The throw fits support board_plane only.
   mass_kg: 0.085                    # user-weighed (kitchen scale, about 0.090 kg then 0.085 kg); mass cancels for Coulomb sliding
   mass_source: user kitchen scale 2026-11-20 (about 0.090 kg, about 0.085 kg after some rice grains fell out)
+  cylinder_mass_kg: 0.1             # the can (not weighed; a flat slide does not depend on it)
   rest_kept_s: 0.30                 # rest samples kept after the last slide row
   min_slide_samples: 4
   min_start_speed_m_s: 0.10
   tumble: {tilt_deg: 15.0, share: 0.3333333333333333, bounce_z_mm: 15.0}
-  first_pass: {'8 ms / gain 80': [collection226, collection223/run16], '6 ms / gain 80': [collection227]}
-  second_pass: [collection223/run5, collection223/run6, collection223/run11, collection223/run12, collection223/run14, collection221]
-  holdouts: [hand80_c226r4b, hand_c223r16c, hand60_c227r1a]   # fixed before any fit (median-slide-sample rule); hand_c223r16c was collection223_run16_repeat3
-  variants: [corr_left, uncorr_left, fused]    # series compared; corr_left is the main one
-  # week-8 options (2026-11-29), all OFF by default: with the defaults every output is the stored one, byte for byte (tests in results/tests/pipeline_options)
-  positions: depth                  # depth = the pose's own position (today); surface = the line of sight through the pose-centre pixel cut with the plane at the
-                                    # throw's resting height (the depth leaves the motion; results/tests/shutter_depth, stop_prediction); two_view = both cameras' lines of
-                                    # sight crossed, the other camera's track interpolated in time (rows without both cameras keep the surface position and are counted).
-                                    # The orientation always comes from the pose. Single-camera variants only (fused stays the mean of the depth positions). Depth-free
-                                    # positions have no height of their own: each throw is shifted to rest at the real half thickness (plan.json z_shift_mm).
-  row_time_ms_per_row: 0.0685         # rolling shutter: capture time + this x (image row of the pose centre - row_time_reference_row), per camera; 0 = off. Measure it in
-  row_time_reference_row: 240       # the lab (results/tests/prep_lab/row_time.py); measured 2026-11-29 with the 100 Hz flash: 0.0685 +/- 0.0005, both cameras (results/tests/row_time_232).
-  cameras: left                     # left (today) | right (the right camera's corrected series is the main one) | both (every planned fit also for the right camera as
-                                    # <fit>_right; the fit step prints left minus right, WARNING above checks.cameras_friction_difference). A repeated right capture (the
-                                    # same capture time as the row before) is written as an invalid observation row (plan.json repeated_rows per throw).
-  observation: position_and_rotation   # | position_only: the rotation weight of the fit is switched off (1e6 rad); results/tests/throw_direction and later tests fitted so
-  border_check: false               # plan: count the window rows on which the projected box touches the image border (within border_px), per camera; WARNING above checks.border_rows
-  border_px: 2
-  landing: {enabled: false, height_mm: 20}   # plan: slide rows with the centre more than height_mm above the resting height are landing rows: marked and kept out of the start state
-  forecast: {start: measured, heldout: configured}   # start: measured (today: first plausible slide sample's local-fit velocities) | cd3 (first three accepted slide frames, the
-                                    # braking of the fitted friction taken into account; results/tests/stop_prediction); heldout: configured (friction.holdouts) | leave_one_out
-                                    # (every training throw predicted with the median of the other throws' one-parameter fits; the sliding-distance error in predictions.json)
+  # Which throws are fitted together, every fit for the left camera (<fit>) and the right camera (<fit>_right). first_pass: per capture setting the
+  # recordings pooled into one fit (`first_pass`); second_pass: one fit per entry (`second_<entry>`; an entry can be a run or a whole collection).
+  # A friction run fits the entries present in its --sets.
+  first_pass: {'8 ms / gain 80': [collection232/run16]}
+  second_pass: [collection231/run1, collection231/run2, collection231/run3, collection231/run4, collection231/run5, collection229/run10, collection229/run11,
+                collection229/run12, collection229/run13, collection229/run14, collection232/run18]
+  # The observations and the fit (every plan writes them into plan.json `options`).
+  observation: position_and_rotation   # the default: the registered rotation is fitted too (weight model.observation_weights.rotation_rad); position_only switches the
+                                    # rotation weight off (1e6 rad): it was used for the week-8 version-1 numbers and lowers nothing but the rotation match. A cylinder
+                                    # (the can) is always fitted on positions only: its spin about the axis is not observable; the plan says so.
+  positions: depth                  # depth = the pose's own position; surface = the line of sight through the pose-centre pixel cut with the plane at the throw's
+                                    # resting height; two_view = both cameras' lines of sight crossed, the other camera's track interpolated in time (rows without
+                                    # both cameras keep the surface position and are counted). The two depth-free methods are checks; the orientation always comes
+                                    # from the pose; each depth-free throw is shifted to rest at the real half thickness.
+  row_time_ms_per_row: 0.0685       # rolling shutter: capture time + this x (image row of the pose centre - row_time_reference_row), per camera. Measured with the
+  row_time_reference_row: 240       # 100 Hz flash: 0.0685 +/- 0.0005 ms per row, both cameras (archived test row_time_232, results/_excluded/tests_archive_2026-12-02)
+  forecast:
+    start_frames: 5                 # stop prediction: the start speed from the first n slide frames with the friction of the other throws (constant deceleration);
+                                    # on the white sheet 3 frames gave a stop error of 4.4-4.7 %, 5 frames 2.2-2.3 %
   workers: 10
   fit_timeout_s: 2400
   model:                            # written into every per-fit video_sysid config
@@ -203,9 +216,10 @@ friction:                           # box on the table from hand throws (slide +
     min_rows_per_throw: 4
     friction: {bounds: [0.05, 1.0], initial: 0.4}
     initial_state: {position_m: 0.02, rotation_rad: 0.2, linear_velocity_m_s: 1.0, angular_velocity_rad_s: 12.0}
-    observation_weights: {position_m: 0.005, rotation_rad: 0.05}
+    observation_weights: {position_m: 0.005, rotation_rad: 0.05}   # each position / rotation error is divided by these before squaring; with observation position_only
+                                    # (and for a cylinder) the rotation weight is replaced by 1e6 rad (not fitted)
     prior_std: 0.08                 # start spread of the per-throw states (fraction of the bound width), the same for EKI and CEM
-    methods:
+    methods:                        # the optimizer recipes (read by ../SysID/scripts/optimizers.py)
       eki: {strict_budget: true, eki: {ensemble_size: 48, initial_std: 0.08, step: 1.0, adaptive: true, global_indices: [0]}}
       cem: {strict_budget: true, cem: {population_size: 64, elite_fraction: 0.25, initial_std: 0.12, global_indices: [0]}}
   tray:                             # box on the tray (robot-held or by hand): tray pose, slip onsets, free slides (friction.tray_clip); moving-plane fits of robot-held slides
@@ -238,4 +252,5 @@ friction:                           # box on the table from hand throws (slide +
     axis_ratio_min: 1.1             # camera tray: a footprint rounder than this (long / across axis) gives no footprint axis (compared with the robot only)
     robot_clock_ms: 50              # robot tilt timing error when no camera comparison gives one
     tilt_sigma_deg: 1.0             # tilt accuracy when no measurement gives one
-    plane: {pixel_step: 2, erode_px: 4, box_margin_px: 6, min_points: 150, ransac_iterations: 200, max_tilt_deg: 60, inlier_mm: 2.5}   # tray floor from the depth inside the tray mask (poses.tray_plane); erode 4 px / 2.5 mm: closest to the robot tilt of four variants tried on tray96_c228r1_whole
+    plane: {pixel_step: 2, erode_px: 4, box_margin_px: 6, min_points: 150, ransac_iterations: 200, max_tilt_deg: 60, inlier_mm: 2.5}   # tray floor from the depth inside the
+                                    # tray mask (poses.tray_plane): erode the mask, keep away from the box, RANSAC with the normal within max_tilt_deg of base z, refit

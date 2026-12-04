@@ -1,18 +1,18 @@
-"""SIMPLE rectangular-box scene -> one Coulomb friction coefficient shared by the configured throws + a 12-coordinate initial state per throw,
-fitted to observed box poses with the optimizers of SysID/scripts (optimizers.py: EKI, CEM).
+"""SIMPLE scene -> one Coulomb friction coefficient shared by the configured throws + a 12-coordinate initial state per throw, fitted to observed
+poses with the optimizers of SysID/scripts (optimizers.py: EKI, CEM).
 
 Usage (paths in the config are resolved relative to the config file; scripts/friction.py writes the configs):
-  python scripts/video_sysid.py validate CONFIG   # load + validate observations; needs only numpy/scipy/yaml
-  python scripts/video_sysid.py fit CONFIG        # full fit with optimizer.optimizer (its `methods` recipe + overrides); needs SIMPLE, pinocchio, coal
+  python scripts/video_sysid.py fit CONFIG        # needs SIMPLE, pinocchio, coal (the sia-simple container)
 
-Supports: static_table (the z = 0 half-space of the table frame, gravity -z) and moving_plane (the box on a prescribed moving plane: native
-stepping in the plane frame with zero model gravity and the fictitious wrench of support.moving_plane, mapped back to the world frame).
-Body: the box (default) or, with box.shape {kind: cylinder, radius_m, height_m}, an upright cylinder (axis z, 8 contact points; static_table only).
+Supports: static_table (the z = 0 half-space of the table frame, gravity -z; the hand throws) and moving_plane (the box on a prescribed moving
+plane, the robot-held tray: native stepping in the plane frame with zero model gravity and the fictitious wrench of support.moving_plane, mapped
+back to the world frame). Body: the box (default) or, with box.shape {kind: cylinder, radius_m, height_m}, an upright cylinder (axis z, 8 contact
+points; static_table only).
 Observations: accepted rows (valid_pose & post_release_candidate & fit_eligible inside each throw's frame interval); rejected rows are masked,
-never interpolated. The simulator runs at the fixed step dt and is sampled at the actual capture times. Optional NPZ keys
-initial_linear_velocity_table / initial_angular_velocity_table give the start velocities of the first accepted row (local fits); without them
-the start guess is the finite difference of the first two rows. Residual evaluation: `parallel.workers` spawned workers evaluate ordered
-candidate batches; thread counts of the numerical libraries are pinned to 1 before numpy is imported.
+never interpolated. The simulator runs at the fixed step dt and is sampled at the actual capture times. The NPZ keys initial_linear_velocity_table
+/ initial_angular_velocity_table (the hand-throw observation files) give the start velocities of the first accepted row (local fits) as the start
+guess; without them (the tray files) the start guess is the finite difference of the first two rows. Residual evaluation: `parallel.workers`
+spawned workers evaluate ordered candidate batches; thread counts of the numerical libraries are pinned to 1 before numpy is imported.
 Units: metres, seconds, radians; quaternions xyzw; world velocities.
 """
 import os,sys
@@ -64,9 +64,10 @@ def load_throws(cfg):
             if np.any(np.diff(t)<=0):raise ValueError(f"{name}: capture times not strictly increasing")
             q=q/np.linalg.norm(q,axis=1,keepdims=True)
             rec=dict(name=name,index=int(spec["index"]),frames=frames,times=t-t[0],t_start=float(t[0]),positions=p,quaternions=q,gaps=int(np.sum(np.diff(frames)>1)),rows=int(rows.sum()))
-            if "initial_linear_velocity_table" in d.files and not moving:   # optional: velocities of the first accepted row from a local fit, used as the start guess
+            if "initial_linear_velocity_table" in d.files and not moving:   # the hand-throw files: velocities of the first accepted row from a local fit, the start guess
                 v0,w0=d["initial_linear_velocity_table"][rows][0],d["initial_angular_velocity_table"][rows][0]
-                if np.isfinite(v0).all() and np.isfinite(w0).all():rec.update(v0_fit=v0.astype(float),w0_fit=w0.astype(float))
+                if not (np.isfinite(v0).all() and np.isfinite(w0).all()):raise ValueError(f"{name}: no local-fit start velocity on the first accepted row")
+                rec.update(v0_fit=v0.astype(float),w0_fit=w0.astype(float))
             if moving:   # tray samples around the interval + gravity in the world frame; tray frame shifted to the interval's plane offset (z = 0 on the floor)
                 pad=float((cfg["support"].get("tray_sample_pad_s",0.6)));ta=d["capture_times_seconds"];m=d["tray_valid"].astype(bool)&(ta>=t[0]-pad)&(ta<=t[-1]+pad)
                 k=int(np.flatnonzero(d["interval_index"]==spec["index"])[0]);off=np.eye(4)
@@ -77,8 +78,8 @@ def load_throws(cfg):
     return out
 
 def initial_guess(throw):
-    """Observed first pose, world velocities by finite differences of the first two accepted rows (or, when the NPZ provides them, the local-fit
-    velocities of the first accepted row: v0_fit / w0_fit). Starting point only."""
+    """Observed first pose and the local-fit velocities of the first accepted row (v0_fit / w0_fit, the hand-throw files) or, without them (the
+    tray files), world velocities by finite differences of the first two accepted rows. Starting point only."""
     t,p,q=throw["times"],throw["positions"],throw["quaternions"];dt=t[1]-t[0]
     if "v0_fit" in throw:return dict(position=p[0].copy(),quaternion=q[0].copy(),linear_velocity=np.array(throw["v0_fit"],float),angular_velocity=np.array(throw["w0_fit"],float))
     v=(p[1]-p[0])/dt;R0,R1=Rotation.from_quat(q[0]),Rotation.from_quat(q[1]);w=(R1*R0.inv()).as_rotvec()/dt
@@ -101,9 +102,9 @@ def unpack(theta,guesses):
         states.append(dict(position=g["position"]+x[:3],quaternion=R.as_quat(),linear_velocity=x[6:9],angular_velocity=x[9:12]))
     return friction,states
 
-# ----------------------------------------------------------------------------- SIMPLE scene (imports deferred so validation runs without it)
+# ----------------------------------------------------------------------------- SIMPLE scene (imports deferred so the module loads without it)
 def make_box_simulator(dims,mass,friction,gravity,support=None,shape=None):
-    """Free-flyer box against a static support: the z = 0 half-space (static table / moving plane) or, with `support` = load_collision_parts(...),
+    """Free-flyer body against a static support: the z = 0 half-space (static table / moving plane) or, with `support` = load_collision_parts(...),
     one static geometry and one box-part collision pair per convex tray part (no half-space then). Same contact settings and friction cone everywhere.
     shape = box.shape of the config: {kind: cylinder, radius_m, height_m} makes the body an upright cylinder (coal.Cylinder, axis z) with 8 contact points
     (4 leave it sinking and tilting at rest); None = the box."""
@@ -131,23 +132,27 @@ def lowest_vertex_z(position,quaternion,dims,shape=None):
     corners=np.array([[sx*h[0],sy*h[1],sz*h[2]] for sx in (-1,1) for sy in (-1,1) for sz in (-1,1)])
     return float((corners@R.T+position)[:,2].min())
 
-def rollout(cfg,friction,state,duration):
-    """Native SIMPLE stepping with zero applied wrench. Returns (times, q[N,7]) at the fixed step."""
+def rollout(cfg,friction,state,duration,velocities=False):
+    """Native SIMPLE stepping with zero applied wrench (static table). Returns (times, q[N,7]) at the fixed step; with velocities=True also v[N,6],
+    the world-frame linear and angular velocity at every step (the free-flyer velocities live in the body frame and are rotated out)."""
     import pinocchio as pin
     model,sim=make_box_simulator(cfg["box"]["dimensions_m"],cfg["box"]["mass_kg"],friction,cfg["gravity_m_s2"],shape=cfg["box"].get("shape"))
     dt=float(cfg["dt"]);steps=int(np.ceil(duration/dt))+1
     q=np.r_[state["position"],state["quaternion"]];R=pin.Quaternion(q[3:7]).toRotationMatrix()
     v=np.r_[R.T@state["linear_velocity"],R.T@state["angular_velocity"]]   # free-flyer velocities live in the body frame
-    qs=np.empty((steps+1,7));qs[0]=q;tau=np.zeros(model.nv)
+    qs=np.empty((steps+1,7));qs[0]=q;tau=np.zeros(model.nv);vs=np.empty((steps+1,6));vs[0]=v
     for k in range(steps):
-        sim.step(q,v,tau,dt);q,v=sim.qnew.copy(),sim.vnew.copy();qs[k+1]=q
-    return np.arange(steps+1)*dt,qs
+        sim.step(q,v,tau,dt);q,v=sim.qnew.copy(),sim.vnew.copy();qs[k+1]=q;vs[k+1]=v
+    times=np.arange(steps+1)*dt
+    if not velocities:return times,qs
+    Rw=Rotation.from_quat(qs[:,3:7]).as_matrix()
+    return times,qs,np.c_[np.einsum("nij,nj->ni",Rw,vs[:,:3]),np.einsum("nij,nj->ni",Rw,vs[:,3:])]
 
 def predict(cfg,throw,friction,state):
-    """World-frame simulated trajectory (times, q[N,7]) for one throw from a world initial state: static table = fixed plane with the model
-    gravity; moving plane = native stepping in the tray frame with zero model gravity and the fictitious wrench of support.moving_plane,
-    mapped back to the world (camera) frame at the step times. The tray kinematics table is built once per throw and process. moving_tray: identical
-    stepping in the (unshifted) asset frame against the cached convex tray parts instead of the plane."""
+    """Simulated trajectory (times, q[N,7]) of one throw from its initial state: static table = rollout (table frame, the model gravity); moving
+    plane = native stepping in the tray frame with zero model gravity and the fictitious wrench of support.moving_plane, mapped back to the world
+    (camera) frame at the step times. The tray kinematics table is built once per throw and process. moving_tray: identical stepping in the
+    (unshifted) asset frame against the cached convex tray parts instead of the plane."""
     kind=support_kind(cfg)
     if kind not in MOVING:return rollout(cfg,friction,state,throw["times"][-1])
     if cfg["box"].get("shape"):raise ValueError("box.shape (cylinder) is supported with support.kind static_table only")
@@ -164,8 +169,8 @@ def predict(cfg,throw,friction,state):
     p,R=tray_to_world(qs[:,:3],Rotation.from_quat(qs[:,3:7]).as_matrix(),tab);return np.arange(steps+1)*dt,np.c_[p,Rotation.from_matrix(R).as_quat()]
 
 def initial_clearance(cfg,throw,state):
-    """Lowest box vertex above the support plane at the initial state (table frame, or the tray/plane frame for a moving plane); moving_tray: signed coal
-    distance between the box (asset-frame relative pose) and the nearest convex tray part (negative = deepest penetration), never the plane z."""
+    """Lowest point of the body above the support plane at the initial state (table frame, or the tray/plane frame for a moving plane); moving_tray:
+    signed coal distance between the box (asset-frame relative pose) and the nearest convex tray part (negative = deepest penetration), never the plane z."""
     kind=support_kind(cfg)
     if kind not in MOVING:return lowest_vertex_z(state["position"],state["quaternion"],cfg["box"]["dimensions_m"],cfg["box"].get("shape"))
     from support.moving_plane import TrayKinematics,world_to_tray_state,load_collision_parts,tray_clearance
@@ -198,15 +203,6 @@ def residual_factory(cfg,throws,guesses):
 
 # ----------------------------------------------------------------------------- parallel residual evaluation (spawned workers, ordered batches)
 _WORKER=None
-
-def worker_count(cfg):
-    """parallel.workers: 'auto' = usable CPUs (scheduler affinity, else cpu_count) minus parallel.reserve_cpus, at least 1; or a positive integer."""
-    pc=cfg.get("parallel") or {};w=pc.get("workers","auto")
-    try:cpus=len(os.sched_getaffinity(0))
-    except AttributeError:cpus=os.cpu_count() or 1
-    if w=="auto":w=max(1,cpus-int(pc.get("reserve_cpus",2)))
-    if type(w) is not int or w<1:raise ValueError(f"parallel.workers must be 'auto' or a positive integer, got {w!r}")
-    return w,cpus
 
 def _init_worker(cfg,throws,guesses,initial,ready):
     """Worker start: build the residual once from plain data and warm it up on the initial vector (SIMPLE is imported inside rollout)."""
@@ -251,19 +247,19 @@ def optimizer_options(cfg):
     cfg["optimizer"]=opts;return opts
 
 def fit(cfg,throws):
-    scripts=Path(os.environ.get("VIDEO_SYSID_SCRIPTS",resolve(cfg,cfg["sysid_scripts"])));sys.path.insert(0,str(scripts))
+    sys.path.insert(0,str(resolve(cfg,cfg["sysid_scripts"])))
     from optimizers import optimize
     import simple
     initial,bounds,guesses=layout(cfg,throws)
     opts=optimizer_options(cfg);ens=opts.get("eki",{}).get("ensemble_size",32)
     if opts.get("optimizer")=="eki" and ens<=len(initial):raise ValueError(f"EKI ensemble_size {ens} must exceed {len(initial)} parameters")
-    workers,cpus=worker_count(cfg);pc=cfg.get("parallel") or {};print(f"{opts.get('optimizer')}: {workers} residual worker(s), {cpus} usable CPUs",flush=True);started=time.perf_counter()
+    workers=int(cfg["parallel"]["workers"]);print(f"{opts.get('optimizer')}: {workers} residual worker(s)",flush=True);started=time.perf_counter()
     with ResidualPool(cfg,throws,guesses,initial,workers) as pool:
         t0=time.perf_counter();result=optimize(pool.residual,initial,bounds,opts,evaluate_batch=pool.batch if workers>1 else None);optimizer_seconds=time.perf_counter()-t0
     seconds=time.perf_counter()-started
-    result.parallel=dict(workers=workers,settings=dict(workers=pc.get("workers","auto"),reserve_cpus=pc.get("reserve_cpus",2)),cpu_count=os.cpu_count(),affinity_cpus=cpus,
-        start_method="spawn" if workers>1 else "in-process",worker_pids=pool.worker_pids,pool_startup_seconds=pool.startup_seconds,optimizer_seconds=optimizer_seconds,total_fitting_seconds=seconds,
-        batches=pool.batches,candidates_dispatched=pool.candidates,warmup_evaluations_per_worker=1 if workers>1 else 0,seed=opts.get("seed"))
+    result.parallel=dict(workers=workers,cpu_count=os.cpu_count(),start_method="spawn" if workers>1 else "in-process",worker_pids=pool.worker_pids,
+        pool_startup_seconds=pool.startup_seconds,optimizer_seconds=optimizer_seconds,total_fitting_seconds=seconds,batches=pool.batches,candidates_dispatched=pool.candidates,
+        warmup_evaluations_per_worker=1 if workers>1 else 0,seed=opts.get("seed"))
     return result,guesses,seconds,simple.__version__
 
 def report(cfg,throws,result,guesses,seconds,version):
@@ -303,17 +299,14 @@ def report(cfg,throws,result,guesses,seconds,version):
     return summary
 
 def main():
-    if len(sys.argv)!=3 or sys.argv[1] not in ("fit","validate"):raise SystemExit("usage: scripts/video_sysid.py fit|validate CONFIG")
+    if len(sys.argv)!=3 or sys.argv[1]!="fit":raise SystemExit("usage: scripts/video_sysid.py fit CONFIG")
     cfg=load_config(sys.argv[2]);throws=load_throws(cfg)
     print(f"box mass {cfg['box']['mass_kg']} kg: {cfg['box'].get('mass_status','assumed')} (source: {cfg['box'].get('mass_source','none')})")
     initial,(lower,upper),guesses=layout(cfg,throws)
     for th,g in zip(throws,guesses):
-        try:clear=f"lowest vertex z {initial_clearance(cfg,th,g):+.4f} m"
-        except ImportError as error:clear=f"clearance not computed ({error})"
         print(f"{th['name']}: {th['rows']} rows, frames {th['frames'][0]}-{th['frames'][-1]} ({th['gaps']} gaps), {th['times'][-1]:.3f} s, "
-              f"v0 {np.round(g['linear_velocity'],3).tolist()} m/s, w0 {np.round(g['angular_velocity'],2).tolist()} rad/s, {clear}")
+              f"v0 {np.round(g['linear_velocity'],3).tolist()} m/s, w0 {np.round(g['angular_velocity'],2).tolist()} rad/s, lowest point z {initial_clearance(cfg,th,g):+.4f} m")
     print(f"parameters: {len(initial)} (1 friction + 12 x {len(throws)} initial-state coordinates); bounds finite: {np.all(np.isfinite(lower)) and np.all(upper>lower)}")
-    if sys.argv[1]=="validate":print("validation OK (no simulation run)");return
     result,guesses,seconds,version=fit(cfg,throws);summary=report(cfg,throws,result,guesses,seconds,version)
     print(json.dumps({k:summary[k] for k in ("friction","cost","evaluations","message","seconds")}|{k:summary["parallel"][k] for k in ("workers","pool_startup_seconds","optimizer_seconds")},default=float))
     for th in summary["throws"]:print(th["name"],f"rms pos {th['rms_position_m']*1000:.1f} mm, rms rot {th['rms_rotation_deg']:.1f} deg")

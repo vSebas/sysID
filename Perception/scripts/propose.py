@@ -29,8 +29,8 @@ import json, time
 from collections import Counter, deque
 from pathlib import Path
 import numpy as np
-from common import CFG, VIEWS, path, rel, write_json, write_image, check
-from clips import timestamps, run_dir, cameras, capture_record
+from common import CFG, VIEWS, rel, write_json, write_image, check
+from clips import timestamps, run_dir, cameras, capture_record, capture_records
 
 PR = CFG['propose']
 
@@ -469,16 +469,15 @@ def throw_image(c, rows, clock, f):
     return write_image(f, np.vstack(tiles))
 
 
-def propose(src, out, window=None):
+def propose(src, out):
     """overview --propose: the proposed selection of one hand-throw recording, <out>/<collection>_<run>_proposed.json (selection format, an
     existing file is never overwritten), a check image per throw in <out>/<collection>_<run>_proposed/, and the stage checks. The CPU scan runs
-    without the GPU lock; the SAM2 tracking takes it. window = (t0, t1): only the rests starting in that stretch (step_start s), written as
-    <collection>_<run>_<t0>-<t1>s_proposed.json."""
+    without the GPU lock; the SAM2 tracking takes it."""
     from clips import Sam2
     from common import gpu_lock
     src, out = str(src), Path(out)
     source = src.split('data/', 1)[-1].strip('/') if 'data/' in src else src
-    name = source.replace('/', '_') + (f'_{window[0]:g}-{window[1]:g}s' if window else '')
+    name = source.replace('/', '_')
     f = out / f'{name}_proposed.json'
     for x in (f, out / f'{name}_proposed'):   # the JSON and its check images: neither is ever overwritten
         if x.exists():
@@ -490,12 +489,10 @@ def propose(src, out, window=None):
     cam, n, d = geometry(source)
     sc = scan(source, rows)
     cands, dropped = rests(sc, cam, n, d, lambda k: clock[rows[k]])
-    inside = lambda t: not window or window[0] <= t <= window[1]
     for c in [c for c in cands if c['k0'] < 2]:   # too close to the recording start for a backward track
         dropped.append(dict(rest_s=[round(float(clock[rows[c['k0']]]), 3), round(float(clock[rows[c['k1']]]), 3)], at_mm=[round(float(x) * 1000) for x in c['X']],
                             rule='recording_start', why='the rest starts in the first two captures of the recording (nothing to track back)'))
-    dropped = [x for x in dropped if inside(x['rest_s'][0])]
-    cands = [c for c in cands if c['k0'] >= 2 and inside(clock[rows[c['k0']]])]
+    cands = [c for c in cands if c['k0'] >= 2]
     for c in cands:
         c['scan'] = {v: dict(bg=sc[v]['bg'], level=sc[v]['level']) for v in VIEWS}
     print(f'{source}: {len(rows)} captures, {len(cands)} rests of the box on the table (CPU scan {time.time() - t0:.0f} s; dropped before tracking: '
@@ -521,11 +518,9 @@ def write_proposal(source, f, cands, dropped, gpu_s):
     t_left = ts['cam_left_color_hw_ts'][rows].astype(float) / 1e3 - ts['step_start'][0]
     t_right = (ts['cam_right_color_hw_ts'].astype(float) / 1e3 - ts['step_start'][0])[rows]
     cam, n, d = geometry(source)
-    records = [r for fp in {x for cs in CFG['clip_sets'].values() for x in cs.get('capture_settings', [])} if path(fp).exists()
-               for r in json.loads(path(fp).read_text())['recordings']]
-    rec = capture_record(records, source)
+    rec = capture_record(capture_records(), source)
     settings = dict(exposure=rec.get('exposure_setting'), gain=rec.get('gain')) if rec else dict(exposure=None, gain=None)
-    col, run = source.removeprefix('_excluded/').split('/')
+    col, run = source.split('/')
     entries, others = [], []
     folder = f.parent / f.name.replace('.json', '')
     folder.mkdir(parents=True)

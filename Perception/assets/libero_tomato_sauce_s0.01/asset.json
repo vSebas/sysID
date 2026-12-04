@@ -1,0 +1,181 @@
+{
+ "id": "libero_tomato_sauce_s0.01",
+ "source": "assets/libero_tomato_sauce (LIBERO repository, MIT; HOPE tomato sauce)",
+ "obj": "textured.obj",
+ "scale": 0.01,
+ "frame": "axes of LIBERO textured.obj, origin at its axis-aligned bounding-box centre, metres = OBJ units x 0.01; NOT rescaled (user instruction)",
+ "centre_obj_units": [
+  0.0,
+  -2.0500000000200913e-05,
+  -0.004084500000000046
+ ],
+ "extents_obj_units": [
+  6.64698,
+  8.284671,
+  7.019821
+ ],
+ "extents_m": [
+  0.0664698,
+  0.08284670999999999,
+  0.07019821000000001
+ ],
+ "axis_of_symmetry": "y",
+ "axis_note": "the can's axis is the asset's y axis (radial spread p10-p90 [0.02464, 0.03415] m against [[0.02578, 0.04865], [0.0224, 0.04877]] for the other two); the base is whichever end FoundationPose puts on the table (measured in step 2)",
+ "radius_m": 0.03083,
+ "height_m": 0.08285,
+ "half_height_m": 0.041425,
+ "radial": {
+  "x": {
+   "radius_median_m": 0.03938,
+   "radius_p10_p90_m": [
+    0.02578,
+    0.04865
+   ],
+   "extent_m": 0.06647
+  },
+  "y": {
+   "radius_median_m": 0.03083,
+   "radius_p10_p90_m": [
+    0.02464,
+    0.03415
+   ],
+   "extent_m": 0.08285
+  },
+  "z": {
+   "radius_median_m": 0.03929,
+   "radius_p10_p90_m": [
+    0.0224,
+    0.04877
+   ],
+   "extent_m": 0.0702
+  }
+ },
+ "profile_along_axis": [
+  {
+   "h_from_mm": -41.4,
+   "h_to_mm": -33.9,
+   "n": 3143,
+   "r_median_mm": 28.6,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": -33.9,
+   "h_to_mm": -26.4,
+   "n": 368,
+   "r_median_mm": 32.3,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": -26.4,
+   "h_to_mm": -18.8,
+   "n": 361,
+   "r_median_mm": 32.3,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": -18.8,
+   "h_to_mm": -11.3,
+   "n": 433,
+   "r_median_mm": 32.0,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": -11.3,
+   "h_to_mm": -3.8,
+   "n": 552,
+   "r_median_mm": 32.1,
+   "r_max_mm": 34.6
+  },
+  {
+   "h_from_mm": -3.8,
+   "h_to_mm": 3.8,
+   "n": 480,
+   "r_median_mm": 31.8,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": 3.8,
+   "h_to_mm": 11.3,
+   "n": 546,
+   "r_median_mm": 32.1,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": 11.3,
+   "h_to_mm": 18.8,
+   "n": 731,
+   "r_median_mm": 32.5,
+   "r_max_mm": 34.5
+  },
+  {
+   "h_from_mm": 18.8,
+   "h_to_mm": 26.4,
+   "n": 677,
+   "r_median_mm": 31.4,
+   "r_max_mm": 34.6
+  },
+  {
+   "h_from_mm": 26.4,
+   "h_to_mm": 33.9,
+   "n": 2844,
+   "r_median_mm": 27.4,
+   "r_max_mm": 34.7
+  },
+  {
+   "h_from_mm": 33.9,
+   "h_to_mm": 41.4,
+   "n": 4160,
+   "r_median_mm": 31.5,
+   "r_max_mm": 36.0
+  }
+ ],
+ "collision_obj": "tomato_sauce_col_m.obj (same shift and scale; for reference only: the simulator wrapper takes a box primitive for the moving body, step 4)",
+ "collision_extents_m": [
+  0.062187719999999995,
+  0.07618538,
+  0.0616397
+ ],
+ "counts": {
+  "v": 14296
+ },
+ "files": {
+  "textured.obj": {
+   "sha256": "190cb8638c3c57e3f672dea9d8389480cb7480879007a892975fd3af3978ebd2",
+   "sha1": "3daf8bee34be4bd7493de9508d00d2afcc3fa2f7"
+  },
+  "textured.mtl": {
+   "sha256": "05f5f754df97f52f7a7f2055229ee9a9a9172ddcedf720cf86e17fd84cc29e63",
+   "sha1": "c095dc4387328091f2d1f09ccf49eeef47c300af"
+  },
+  "texture_map.png": {
+   "sha256": "9372cff38688004b69e7a1fc60ffa2576d6cf31a884de279d0d67bdd4a35c631",
+   "sha1": "6c9867bcc8ed6e0b0bf33972a3e6c3a205ad6bd3"
+  },
+  "tomato_sauce_col_m.obj": {
+   "sha256": "72672a47b7b6685c0037d50718359c536609388f1313471ddc2c0b43b72ee036",
+   "sha1": "4ca473dc92762b639e083a571f0f15471d8dbf42"
+  }
+ },
+ "source_files": {
+  "textured.obj": {
+   "sha256": "b75cd4063af13da2c3c95f4ed6cc2fbdc00f51730b49b704feb6f1ef362204bf",
+   "sha1": "e9d38e92214ec5d48e6179ae9d539f644a303618"
+  },
+  "textured.mtl": {
+   "sha256": "05f5f754df97f52f7a7f2055229ee9a9a9172ddcedf720cf86e17fd84cc29e63",
+   "sha1": "c095dc4387328091f2d1f09ccf49eeef47c300af"
+  },
+  "texture_map.png": {
+   "sha256": "9372cff38688004b69e7a1fc60ffa2576d6cf31a884de279d0d67bdd4a35c631",
+   "sha1": "6c9867bcc8ed6e0b0bf33972a3e6c3a205ad6bd3"
+  },
+  "tomato_sauce_col.obj": {
+   "sha256": "fb46ade7d53f2c825dbcb686cd376bb8c6e996e5264de0113933d04c810eed2c",
+   "sha1": "178a7333216c23eefa65c204d53b3f0304869707"
+  },
+  "tomato_sauce.xml": {
+   "sha256": "b13d88bc065d04481150832581812bd0cbc9e4c0efcabccda2dc8d58654ee32b",
+   "sha1": "8fe822bf4a532827a156dac3124fb295fe7d30e2"
+  }
+ }
+}

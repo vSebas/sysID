@@ -1,70 +1,44 @@
-"""Friction of the butter box from the analysed clip series: observation files and fit configs for scripts/video_sysid.py, the fits (EKI and CEM)
-in the SIMPLE container, held-out forecasts, a simulator-free deceleration check per throw, and the box on the tray (held by the robot or by
-hand): tray pose, slip onsets (static friction) and free slides (kinetic friction).
+"""Friction of the thrown object from the analysed clip series: observation files and fit configs for scripts/video_sysid.py, the fits (EKI and
+CEM) in the SIMPLE container, the predictions (stop prediction and mid-slide test, container side too) and a simulator-free deceleration check
+per throw; and the box on the tray (held by the robot or by hand): tray pose, slip onsets (static friction), free slides (kinetic friction) and
+the moving-plane fit inputs of the robot-held slides.
 
 Frames and units: world = robot base (z up), metres, seconds. Table frame (one per calibration): z = normal of the calibrated board plane, x = world
-x projected on that plane, origin chosen so that resting box centres sit at half the real box thickness (13 mm). Throw observations are the
-depth-corrected, symmetry-resolved left-camera series (variant corr_left; uncorr_left and fused left+right are comparisons). Tray frame: floor
-plane under the box; robot-held from the box resting on the tray at the clip start, moved with the recorded end-effector pose; held by hand
-from the cameras' floor planes (tray_clip).
+x projected on that plane, origin chosen so that resting object centres sit at half the real thickness of the resting face (box: 13 mm). Throw
+observations are the depth-corrected, symmetry-resolved series of one camera, each pose at its row-time-shifted capture time: variant corr_left
+(the left camera) and corr_right (the right camera); every fit is made for both, the right camera's as <fit>_right. Tray frame: floor plane under
+the box; robot-held from the box resting on the tray at the clip start, moved with the recorded end-effector pose; held by hand from the cameras'
+floor planes (tray_clip).
 
 Outputs in one folder (pipeline.py friction --out DIR, under Perception/ so the container sees it): observations/hand_throws_<variant>.npz,
 plan.json, configs/<fit>_<optimizer>.yaml, fits/<fit>/<optimizer>/ (video_sysid summary.json, fit.npz, per-throw files),
-fits/predictions.json + predictions_<variant>.npz, trays.json, tray_fit/<slide>.npz + staged.json + tray_fit/<slide>/<optimizer>/.
+fits/predictions.json + predictions_<fit>_<variant>.npz (stop prediction, mid-slide test) and fits/series/<throw>_<fit>_<variant>.png
+(reports.prediction_series); trays.json, tray_fit/<slide>.npz + staged.json + tray_fit/<slide>/<optimizer>/ (friction --steps trays).
 """
-import json, os, subprocess, sys
+import hashlib, json, os, subprocess, sys
 from pathlib import Path
 import numpy as np
-from common import CFG, CLIP_FILES, ROOT, VIEWS, path, rel, write_json, d2_resolve, summary, clip_file
+from common import CFG, CLIP_FILES, ROOT, VIEWS, path, rel, summary, write_json, clip_file, object_of
 
 F = CFG['friction']
 G = F['model']['gravity_m_s2']
-REAL = np.array(CFG['assets']['box_dimensions_m'])
 R_STOP_M = 0.003   # stopped = every later sample within 3 mm (horizontal) of the final position; the same rule for measured and simulated series
-FITS_OF_VARIANT = {'corr_left': 'first_pass', 'uncorr_left': 'first_pass_uncorr_left', 'fused': 'first_pass_fused'}
+VARIANTS = {'corr_left': 'first_pass', 'corr_right': 'first_pass_right'}   # series variant (camera) -> name of its first-pass fit
+BORDER_PX = 2   # a row counts as "on the image border" when the projected object comes within this of the edge
+REAL = np.array(CFG['assets']['box_dimensions_m'])   # the butter box (the tray clips)
 
 
-# --------------------------------------------------------------------------------------------------------------------- week-8 options (all off by default)
 def positions_mode():
-    """friction.positions: depth (the pose's own position; today), surface (line of sight cut with the resting-height plane), two_view."""
+    """friction.positions: depth (the pose's own position; the default), surface (line of sight cut with the resting-height plane; a check),
+    two_view (both cameras' lines of sight crossed; a check)."""
     return F.get('positions', 'depth')
 
 
-def cameras_mode():
-    """friction.cameras: left (today), right, both."""
-    return F.get('cameras', 'left')
-
-
-def fits_of_variant():
-    """Fit name per series variant. The main camera keeps today's names (first_pass, second_<group>); cameras: both adds the right camera's
-    corr_right series as first_pass_right / second_<group>_right; cameras: right makes corr_right the main variant under today's names."""
-    if cameras_mode() == 'right':
-        return {'corr_right': 'first_pass', 'corr_left': 'first_pass_left', 'uncorr_left': 'first_pass_uncorr_left', 'fused': 'first_pass_fused'}
-    m = dict(FITS_OF_VARIANT)
-    if cameras_mode() == 'both':
-        m['corr_right'] = 'first_pass_right'
-    return m
-
-
-def week8_options():
-    """The week-8 options that are switched on, for the record (empty with the defaults: then every output is the stored one, byte for byte)."""
-    o = {}
-    if positions_mode() != 'depth':
-        o['positions'] = positions_mode()
-    if F.get('row_time_ms_per_row', 0):
-        o.update(row_time_ms_per_row=F['row_time_ms_per_row'], row_time_reference_row=F.get('row_time_reference_row', 240))
-    if cameras_mode() != 'left':
-        o['cameras'] = cameras_mode()
-    if F.get('observation', 'position_and_rotation') != 'position_and_rotation':
-        o['observation'] = F['observation']
-    if F.get('border_check'):
-        o['border_check'] = True
-    if (F.get('landing') or {}).get('enabled'):
-        o['landing'] = F['landing']
-    fc = F.get('forecast') or {}
-    if fc.get('start', 'measured') != 'measured' or fc.get('heldout', 'configured') != 'configured':
-        o['forecast'] = fc
-    return o
+def options():
+    """The settings of the observations and the fit, for the record in plan.json (friction.observation: position_and_rotation = the registered
+    rotation is fitted too, weight model.observation_weights.rotation_rad, the default; position_only = the rotation weight is switched off)."""
+    return dict(positions=positions_mode(), observation=F['observation'], row_time_ms_per_row=F['row_time_ms_per_row'], row_time_reference_row=F['row_time_reference_row'],
+                start_frames=start_frames())
 
 
 def camera_geometry(C, cam):
@@ -83,12 +57,9 @@ def pixel_rows(C, cam, p):
 
 def shifted_times(C, cam, p, t):
     """friction.row_time_ms_per_row: the capture time of a row plus the row time times (the pose centre's image row - the reference row); the
-    rolling shutter exposes the rows one after another, so the box's row is captured later than the frame's time stamp says. 0 = today's times."""
-    tau = F.get('row_time_ms_per_row', 0)
-    if not tau:
-        return t
+    rolling shutter exposes the rows one after another, so the box's row is captured later than the frame's time stamp says."""
     rows = pixel_rows(C, cam, p)
-    return np.where(np.isfinite(rows), t + tau * 1e-3 * (rows - F.get('row_time_reference_row', 240)), t)
+    return np.where(np.isfinite(rows), t + F['row_time_ms_per_row'] * 1e-3 * (rows - F['row_time_reference_row']), t)
 
 
 def interp_dir(tq, t, D):
@@ -158,14 +129,14 @@ def reposition(C, cam, p, acc, t, mode, other=None):
 
 
 def border_rows(C, cam, win, acc):
-    """Rows of the fit window on which the projected real box touches the image border (within friction.border_px) in camera cam."""
+    """Rows of the fit window on which the projected real object touches the image border (within BORDER_PX) in camera cam."""
     m = C['methods'].get(f'FP-{cam[0].upper()}')
     if m is None:
         return None
     K, R, c = camera_geometry(C, cam)
-    h = REAL / 2
+    h = np.array(C['obj']['dimensions_m']) / 2
     corners = np.array([[sx * h[0], sy * h[1], sz * h[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
-    px = F.get('border_px', 2)
+    px = BORDER_PX
     n = 0
     for k in win:
         T = m['T'][k]
@@ -177,14 +148,6 @@ def border_rows(C, cam, win, acc):
         if u.min() < px or v.min() < px or u.max() > 639 - px or v.max() > 479 - px:
             n += 1
     return n
-
-
-def group_of(src):
-    """Recording group of a source run: the collection for 221/226/227, else the run (collection223/runN)."""
-    for g in ('collection226', 'collection227', 'collection221'):
-        if src.startswith(g):
-            return g
-    return src
 
 
 # --------------------------------------------------------------------------------------------------------------------- throw observations
@@ -207,48 +170,54 @@ def rot_velocity(t, R, seg, window=5):
 
 
 def observation_series(C, variant):
-    """(positions [n,3], rotations [n,3,3], accepted [n], times [n]) in the world frame: the left camera (corr_left / uncorr_left), the right
-    camera (corr_right; friction.cameras) or the fused left+right corrected series (mean position, chordal mean rotation after putting the right
-    rotation on the left one's D2 branch, mean time). With the week-8 options on, the single-camera variants get the row-time-shifted times
-    (friction.row_time_ms_per_row) and the depth-free positions (friction.positions); the fallback flags of two_view are kept on the clip."""
-    if variant in ('corr_left', 'uncorr_left', 'corr_right'):
-        cam = 'right' if variant == 'corr_right' else 'left'
-        z = np.load(clip_file(C['o'], 'resolved' if variant == 'uncorr_left' else 'corrected', cam))
-        P = z['poses_world_resolved'] if variant == 'uncorr_left' else z['poses_world']
-        p, R, acc, t = P[:, :3, 3], P[:, :3, :3], z['accepted'].astype(bool), C['methods'][f'FP-{cam[0].upper()}']['t']
-        if variant == 'corr_right':   # a repeated right capture (the same time as the row before) is the same image again: build() writes it as an invalid row (the
-            C.setdefault('repeat_rows', {})[variant] = np.r_[False, np.diff(t) <= 1e-4]   # first row stays); the phases, windows and velocities still see the row
-        t = shifted_times(C, cam, p, t)
-        if positions_mode() in ('surface', 'two_view'):
-            C.setdefault('pose_positions', {})[variant] = p.copy()   # the pose's own (depth) positions: the landing option reads the height from them
-            other = None
-            if positions_mode() == 'two_view':
-                oc = 'right' if cam == 'left' else 'left'
-                fo = clip_file(C['o'], 'corrected', oc)
-                if fo.exists() and f'FP-{oc[0].upper()}' in C['methods']:
-                    zo = np.load(fo)
-                    po, to = zo['poses_world'][:, :3, 3], C['methods'][f'FP-{oc[0].upper()}']['t']
-                    other = (po, zo['accepted'].astype(bool) & np.r_[True, np.diff(to) > 1e-4], shifted_times(C, oc, po, to), oc)   # repeated captures dropped as above
-            p, fb = reposition(C, cam, p, acc, t, positions_mode(), other)
-            C.setdefault('position_fallback', {})[variant] = fb
-        return p, R, acc, t
-    zl = np.load(clip_file(C['o'], 'corrected', 'left'))
-    t = C['methods']['FP-L']['t']
-    zr = np.load(clip_file(C['o'], 'corrected', 'right'))
-    acc = zl['accepted'].astype(bool) & zr['accepted'].astype(bool)
-    p = 0.5 * (zl['poses_world'][:, :3, 3] + zr['poses_world'][:, :3, 3])
-    R = zl['poses_world'][:, :3, :3].copy()
-    for k in np.flatnonzero(acc):
-        U, _, Vt = np.linalg.svd(zl['poses_world'][k][:3, :3] + d2_resolve(zr['poses_world'][k][:3, :3], zl['poses_world'][k][:3, :3])[0])
-        R[k] = U @ np.diag([1, 1, np.linalg.det(U @ Vt)]) @ Vt
-    return p, R, acc, 0.5 * (t + C['methods']['FP-R']['t'])
+    """(positions [n,3], rotations [n,3,3], accepted [n], times [n]) in the world frame of one camera's depth-corrected, symmetry-resolved
+    series: corr_left (the left camera) or corr_right (the right camera), each pose at its row-time-shifted capture time
+    (friction.row_time_ms_per_row) and, with friction.positions surface or two_view, with the depth-free position; the fallback flags of
+    two_view are kept on the clip."""
+    cam = 'right' if variant == 'corr_right' else 'left'
+    z = np.load(clip_file(C['o'], 'corrected', cam))
+    P = z['poses_world']
+    p, R, acc, t = P[:, :3, 3], P[:, :3, :3], z['accepted'].astype(bool), C['methods'][f'FP-{cam[0].upper()}']['t']
+    if variant == 'corr_right':   # a repeated right capture (the same time as the row before) is the same image again: build() writes it as an invalid row (the
+        C.setdefault('repeat_rows', {})[variant] = np.r_[False, np.diff(t) <= 1e-4]   # first row stays); the phases, windows and velocities still see the row
+    t = shifted_times(C, cam, p, t)
+    if positions_mode() in ('surface', 'two_view'):
+        other = None
+        if positions_mode() == 'two_view':
+            oc = 'right' if cam == 'left' else 'left'
+            fo = clip_file(C['o'], 'corrected', oc)
+            if fo.exists() and f'FP-{oc[0].upper()}' in C['methods']:
+                zo = np.load(fo)
+                po, to = zo['poses_world'][:, :3, 3], C['methods'][f'FP-{oc[0].upper()}']['t']
+                other = (po, zo['accepted'].astype(bool) & np.r_[True, np.diff(to) > 1e-4], shifted_times(C, oc, po, to), oc)   # repeated captures dropped as above
+        p, fb = reposition(C, cam, p, acc, t, positions_mode(), other)
+        C.setdefault('position_fallback', {})[variant] = fb
+    return p, R, acc, t
 
 
-def lowest_vertex(p, R):
-    """Height (m) of the lowest corner of the real box at centre p, rotation R."""
-    h = REAL / 2
+def lowest_vertex(p, R, dims):
+    """Height (m) of the lowest corner of the real object (box of dimensions dims in its mesh frame) at centre p, rotation R."""
+    h = np.asarray(dims) / 2
     c = np.array([[sx * h[0], sy * h[1], sz * h[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
     return float((c @ R.T + p)[:, 2].min())
+
+
+def run_object(clips):
+    """The one object of a friction run (common.object_of of the clips' sets); a run that mixes objects stops: one observation file and fit
+    model hold one body."""
+    objs = {json.dumps(C['obj'], sort_keys=True): C['obj'] for C in clips}
+    if len(objs) > 1:
+        raise SystemExit(f"friction: the clip sets film different objects ({', '.join(o['name'] for o in objs.values())}); run them separately (--sets)")
+    return next(iter(objs.values())) if objs else object_of()
+
+
+def sim_body(obj):
+    """The simulator body of an object: dimensions_m in the simulator's frame and the shape for video_sysid (box: the real dimensions, mesh
+    frame; cylinder: axis z, [2r, 2r, h], shape {kind, radius_m, height_m})."""
+    s = obj.get('shape')
+    if s and s.get('kind') == 'cylinder':
+        return [2 * float(s['radius_m']), 2 * float(s['radius_m']), float(s['height_m'])], dict(kind='cylinder', radius_m=float(s['radius_m']), height_m=float(s['height_m']))
+    return [float(x) for x in obj['dimensions_m']], None
 
 
 def coulomb_fit(t, xy, v_start):
@@ -280,11 +249,14 @@ def coulomb_fit(t, xy, v_start):
 def build(variant, clips):
     """Observation rows of every hand throw for one series variant, the table frame per calibration, the per-throw classification (usable or
     why not) and the deceleration check. Window per throw: from the first plausible slide sample with local-fit velocities to rest_kept_s after the
-    last slide sample; the start velocities come from the local fits (initial_*_velocity_table, read by video_sysid)."""
+    last slide sample; the start velocities come from the local fits (initial_*_velocity_table, read by video_sysid). A cylinder object (the
+    can) is written upright (identity orientation, no spin): its registered orientation about the axis is not an observation the fit uses."""
     from scipy.spatial.transform import Rotation
     from series import board_plane, segments, velocity
     if F['vertical'] != 'board_plane':   # the SIMPLE table model has gravity along -z of the table frame (the board plane)
         raise SystemExit(f"friction.vertical {F['vertical']!r}: the throw fits support board_plane only (gravity perpendicular to the table)")
+    obj = run_object(clips)
+    dims, cylinder = np.array(obj['dimensions_m'], float), bool(sim_body(obj)[1])
     planes, data = {}, {}
     for C in clips:
         if C['run'] not in planes:
@@ -300,7 +272,7 @@ def build(variant, clips):
         vals = []
         for C in cs:
             p, R, acc, t = data[C['rec']['clip']]
-            vals += [float(nrm @ p[k] - REAL[int(np.abs(nrm @ R[k]).argmax())] / 2) for k in range(C['n']) if C['phase'][k] == 'rest' and acc[k]]
+            vals += [float(nrm @ p[k] - dims[int(np.abs(nrm @ R[k]).argmax())] / 2) for k in range(C['n']) if C['phase'][k] == 'rest' and acc[k]]
         d = float(np.median(vals))
         ex = np.array([1., 0, 0]) - nrm[0] * nrm
         ex /= np.linalg.norm(ex)
@@ -318,22 +290,15 @@ def build(variant, clips):
         sl = [k for k in range(C['n']) if ph[k] == 'slide' and acc[k]]
         rs_all = [k for k in range(C['n']) if ph[k] == 'rest' and acc[k]]
         zs = None
-        if positions_mode() in ('surface', 'two_view') and rs_all:   # week-8 option: depth-free positions carry no height of their own (they sit on the throw's resting
-            face = int(np.abs(Rt[rs_all[0]][2, :]).argmax())            # plane), so each throw rests at the real half thickness of its resting face in the table frame:
-            zs = REAL[face] / 2 - float(np.median(pt_[rs_all, 2]))      # the per-throw shift the shutter_depth / stop_prediction tests applied ('z shift')
+        if positions_mode() in ('surface', 'two_view') and rs_all:   # depth-free positions carry no height of their own (they sit on the throw's resting plane),
+            face = int(np.abs(Rt[rs_all[0]][2, :]).argmax())            # so each throw rests at the real half thickness of its resting face in the table frame:
+            zs = dims[face] / 2 - float(np.median(pt_[rs_all, 2]))      # the per-throw shift the depth-free tests applied ('z shift')
             pt_ = pt_ + np.r_[0.0, 0.0, zs]
-        e = dict(clip=C['rec']['clip'], index=idx, source=C['run'], group=group_of(C['run']), setting=C['rec']['setting'], date=C['rec']['date'],
+        e = dict(clip=C['rec']['clip'], index=idx, source=C['run'], setting=C['rec']['setting'], date=C['rec']['date'],
                  calibration=(C['cal'] or '')[:8], slide_rows=int(sum(ph[k] == 'slide' for k in range(C['n']))), slide_plausible=len(sl), rest_plausible=len(rs_all))
         if zs is not None:
             e['z_shift_mm'] = round(zs * 1000, 2)
-        L = F.get('landing') or {}   # week-8 option: slide rows with the centre well above the resting height are landing rows, kept out of the start state
-        landing = []
-        if L.get('enabled') and rs_all and sl:   # the height from the pose's own positions (surface / two_view positions sit on the resting plane by construction)
-            pz = ((C.get('pose_positions', {}).get(variant, p) - o) @ B)[:, 2]
-            landing = [k for k in sl if pz[k] > float(np.median(pz[rs_all])) + L.get('height_mm', 20) / 1000]
-        start = next((k for k in sl if k not in landing and np.isfinite(V[k]).all() and np.isfinite(Wt[k]).all()), None)
-        if L.get('enabled'):
-            e['landing_rows'] = len(landing)
+        start = next((k for k in sl if np.isfinite(V[k]).all() and np.isfinite(Wt[k]).all()), None)
         reasons = []
         if len(sl) < F['min_slide_samples']:
             reasons.append(f'only {len(sl)} plausible slide samples (< {F["min_slide_samples"]})')
@@ -364,12 +329,11 @@ def build(variant, clips):
                      slide_duration_s=round(float((t[rs_all[0]] if rs_all else t[last_slide]) - t[start]), 3), v0_m_s=[round(float(x), 4) for x in V[start]],
                      w0_rad_s=[round(float(x), 3) for x in Wt[start]], speed0_m_s=round(float(np.linalg.norm(V[start][:2])), 3),
                      rest_position_table_m=[round(float(x), 5) for x in pt_[rs_all[0]]] if rs_all else None, rest_time_s=float(t[rs_all[0]] - t[start]) if rs_all else None,
-                     start_lowest_vertex_mm=round(lowest_vertex(pt_[start], Rt[start]) * 1000, 1))
+                     start_lowest_vertex_mm=round(lowest_vertex(pt_[start], Rt[start], dims) * 1000, 1))
             ks = [k for k in win if acc[k]]
             if len(ks) >= 4:
                 e.update(coulomb_fit(t[ks] - t[start], pt_[ks, :2], V[start][:2]))
-            if F.get('border_check'):   # week-8 option: the projected box touching the image border inside the window, per camera
-                e['border_rows'] = {cam: border_rows(C, cam, win, acc) for cam in VIEWS if f'FP-{cam[0].upper()}' in C['methods']}
+            e['border_rows'] = {cam: border_rows(C, cam, win, acc) for cam in VIEWS if f'FP-{cam[0].upper()}' in C['methods']}
             fb = C.get('position_fallback', {}).get(variant)
             if fb is not None and positions_mode() == 'two_view':
                 e['two_view_fallback_rows'] = int(sum(bool(fb[k]) for k in win if acc[k]))
@@ -380,38 +344,48 @@ def build(variant, clips):
             for k in win:
                 if not (np.isfinite(pt_[k]).all() and np.isfinite(Rt[k]).all()):   # no estimate on this row: not written (the fit masks rejected rows anyway)
                     continue
-                rows.append((idx, int(C['rows'][k]), float(t[k]), bool(acc[k] and not dup[k]), True, pt_[k], Rotation.from_matrix(Rt[k]).as_quat(),
-                             V[start] if k == vrow else np.full(3, np.nan), Wt[start] if k == vrow else np.full(3, np.nan)))
+                rows.append((idx, int(C['rows'][k]), float(t[k]), bool(acc[k] and not dup[k]), True, pt_[k],
+                             np.array([0., 0., 0., 1.]) if cylinder else Rotation.from_matrix(Rt[k]).as_quat(),
+                             V[start] if k == vrow else np.full(3, np.nan), (np.zeros(3) if cylinder else Wt[start]) if k == vrow else np.full(3, np.nan)))
         throws.append(e)
     return rows, throws, frames
 
 
-def write_npz(p, rows):
-    """Observation file in the format of scripts/video_sysid.py (static table support)."""
+def write_npz(p, rows, obj):
+    """Observation file in the format of scripts/video_sysid.py (static table support) for the object obj (sim_body dimensions)."""
     col = lambda i: np.array([r[i] for r in rows])
-    np.savez_compressed(p, box_dimensions_m=REAL, com_assumption=np.array('uniform_density_geometric_center'), throw_index=col(0), frame_ids=col(1),
+    np.savez_compressed(p, box_dimensions_m=np.array(sim_body(obj)[0]), com_assumption=np.array('uniform_density_geometric_center'), throw_index=col(0), frame_ids=col(1),
                         capture_times_seconds=col(2), valid_pose=col(3), post_release_candidate=col(4), fit_eligible=np.ones(len(rows), bool),
                         positions_table_com=col(5), orientations_table=col(6), initial_linear_velocity_table=col(7), initial_angular_velocity_table=col(8),
                         support_kind=np.array('static_table'))
 
 
-def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, workers, support=None, min_rows=None):
-    """One video_sysid config: model settings from configs/pipeline.yaml friction.model, paths relative to the config file."""
+def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, obj, support=None, min_rows=None, workers=None):
+    """One video_sysid config: model settings from configs/pipeline.yaml friction.model, the body of the object obj, paths relative to the
+    config file. friction.observation position_and_rotation (the default) fits the registered rotation with model.observation_weights.rotation_rad;
+    position_only switches the rotation weight off (1e6 rad). A cylinder (the can) is always fitted on positions only, whatever the setting:
+    its spin about the axis is not observable and its orientation is written upright. support = the moving-plane support of a tray fit
+    (tray_stage); min_rows / workers override the model's row minimum and friction.workers."""
     import yaml
+    if F['observation'] not in ('position_only', 'position_and_rotation'):
+        raise SystemExit(f"friction.observation must be position_only or position_and_rotation, not {F['observation']!r}")
     m = F['model']
     relto = lambda q: os.path.relpath(q, cfg_path.parent)
     opt = dict(optimizer=optimizer, max_evaluations=int(budget), seed=0, **{optimizer: {('ensemble_size' if optimizer == 'eki' else 'population_size'): int(size),
                                                                                             'initial_std': m['prior_std']}})
-    ow = m['observation_weights']
-    if F.get('observation', 'position_and_rotation') == 'position_only':   # week-8 option: the rotations weigh nothing in the fit (the pose model's rotations are the noisier part)
-        ow = dict(ow, rotation_rad=1e6)
+    dims, shape = sim_body(obj)
+    ow = dict(m['observation_weights'])
+    if F['observation'] == 'position_only' or shape:
+        ow['rotation_rad'] = 1e6
+    body = dict(dimensions_m=dims, mass_kg=F['mass_kg'], mass_status='user_weighed', mass_source=F['mass_source'], com='uniform_density_geometric_center')
+    if shape:
+        body.update(shape=shape, mass_kg=F['cylinder_mass_kg'], mass_status='assumed', mass_source='not weighed; a flat slide does not depend on it')
     cfg = dict(observations=relto(npz), output=relto(out), sysid_scripts=relto(path(CFG['paths']['sysid_scripts'])),
                throws={th['clip']: dict(index=int(th['index']), frames=[int(th['window_rows'][0]), int(th['window_rows'][1]) + 1]) for th in throws},
-               min_rows_per_throw=min_rows or m['min_rows_per_throw'],
-               box=dict(dimensions_m=REAL.tolist(), mass_kg=F['mass_kg'], mass_status='user_weighed', mass_source=F['mass_source'], com='uniform_density_geometric_center'),
+               min_rows_per_throw=min_rows or m['min_rows_per_throw'], box=body,
                gravity_m_s2=m['gravity_m_s2'], dt=m['dt'], contact_penetration_tolerance_m=m['contact_penetration_tolerance_m'], friction=m['friction'],
-               initial_state=m['initial_state'], observation_weights=ow, optimizer=opt, parallel=dict(workers=int(workers), reserve_cpus=2),
-               methods=m['methods'])
+               initial_state=m['initial_state'], observation_weights=dict(position_m=ow['position_m'], rotation_rad=ow['rotation_rad']), optimizer=opt,
+               parallel=dict(workers=int(workers or F['workers'])), methods=m['methods'])
     if support:
         cfg['support'] = support
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,57 +393,53 @@ def fit_config(cfg_path, npz, out, throws, optimizer, size, budget, workers, sup
 
 
 def plan(clips, out):
-    """Observation files of every variant, the fit plan (first pass on the first_pass settings minus the held-out throws, second pass per
-    recording group) and one EKI and one CEM config per fit (same data, bounds, start spread and budget; the EKI ensemble and the CEM elites both
-    exceed the parameter count 1 + 12 throws), plus the held-out configs read by the forecasts. Writes plan.json."""
+    """Observation files of both variants, the fit plan (first pass: the recordings of friction.first_pass pooled per setting; second pass: one
+    fit per entry of friction.second_pass, its throws not in the first pass) and one EKI and one CEM config per fit and camera (same data,
+    bounds, start spread and budget; the EKI ensemble and the CEM elites both exceed the parameter count 1 + 12 throws). Writes plan.json."""
     out = Path(out)
-    from common import CLIP_FILES, depth_key
-    meta = dict(variants={}, inputs={C['rec']['clip']: dict(depth=CLIP_FILES[depth_key()], poses={m['cam']: rel(m['file']) for m in C['methods'].values()}) for C in clips})
-    cams = cameras_mode()   # week-8 option friction.cameras: the right camera's series as one more variant (corr_right), main for 'right'
-    variants = list(F['variants']) + (['corr_right'] if cams in ('right', 'both') and 'corr_right' not in F['variants'] else [])
-    main_v = 'corr_right' if cams == 'right' else 'corr_left'
-    for variant in variants:
+    obj = run_object(clips)
+    meta = dict(object=obj, variants={}, inputs={C['rec']['clip']: dict(depth=CLIP_FILES['depth_lag'], poses={m['cam']: rel(m['file']) for m in C['methods'].values()}) for C in clips})
+    for variant in VARIANTS:
         rows, throws, frames = build(variant, clips)
         f = out / 'observations' / f'hand_throws_{variant}.npz'
         f.parent.mkdir(parents=True, exist_ok=True)
-        write_npz(f, rows)
+        write_npz(f, rows, obj)
         meta['variants'][variant] = dict(npz=rel(f), rows=len(rows), throws=throws, table_frames={c: dict(d_m=v['d'], table_minus_board_mm=v['table_minus_board_mm'],
                                          rest_samples=v['rest_samples'], basis=v['basis'].tolist(), origin=v['origin'].tolist()) for c, v in frames.items()})
-    main = {th['clip']: th for th in meta['variants'][main_v]['throws']}
-    p = dict(first_pass=dict(train=[], holdout=[], excluded=[]), second_pass={})
+    main = {th['clip']: th for th in meta['variants']['corr_left']['throws']}
+    p = dict(first_pass=dict(train=[], excluded=[]), second_pass={})
     for setting, groups in F['first_pass'].items():
         for g in groups:
             mine = [th for th in main.values() if th['setting'] == setting and th['source'].startswith(g)]
-            p['first_pass']['holdout'] += [th['clip'] for th in mine if th['clip'] in F['holdouts']]
-            p['first_pass']['train'] += [th['clip'] for th in sorted(mine, key=lambda th: (th['slide_plausible'], th['clip'])) if th['usable'] and th['clip'] not in F['holdouts']]
+            p['first_pass']['train'] += [th['clip'] for th in sorted(mine, key=lambda th: (th['slide_plausible'], th['clip'])) if th['usable']]
             p['first_pass']['excluded'] += [th['clip'] for th in mine if not th['usable']]
     for g in F['second_pass']:
-        us = [th['clip'] for th in main.values() if th['source'].startswith(g) and th['usable'] and th['clip'] not in p['first_pass']['train'] + p['first_pass']['holdout']]
+        us = [th['clip'] for th in main.values() if th['source'].startswith(g) and th['usable'] and th['clip'] not in p['first_pass']['train']]
         if us:
             p['second_pass'][g] = us
     meta['plan'], meta['configs'] = p, {}
-    FOV = fits_of_variant()
+    cylinder = bool(sim_body(obj)[1])
+    observation = 'position_only (cylinder: the spin about the axis is not observable)' if cylinder else F['observation']
     for opt in ('eki', 'cem'):
-        jobs = [('first_pass', main_v, p['first_pass']['train'])] + [('second_' + g.replace('/', '_'), main_v, cl) for g, cl in p['second_pass'].items()]
-        jobs += [(FOV[v], v, p['first_pass']['train']) for v in variants if v != main_v]
-        if cams == 'both':   # the second passes for the right camera as well, as <name>_right
-            jobs += [('second_' + g.replace('/', '_') + '_right', 'corr_right', cl) for g, cl in p['second_pass'].items()]
-        for name, variant, names in jobs:
-            ths = [th for th in meta['variants'][variant]['throws'] if th['clip'] in names and 'window_rows' in th]   # a variant without a window for a train throw (no slide start in its series) leaves it out
-            dim = 1 + 12 * len(ths)
-            ens = int(32 * np.ceil(max(dim + 1, 64) * 1.25 / 32))
-            pop = int(32 * np.ceil(4 * (dim + 1) / 32))
-            budget = int(256 * np.ceil(max(24 * ens, 10 * pop) / 256))
-            size = ens if opt == 'eki' else pop
-            c = out / 'configs' / f'{name}_{opt}.yaml'
-            fit_config(c, out / 'observations' / f'hand_throws_{variant}.npz', out / 'fits' / name / opt, ths, opt, size, budget, F['workers'])
-            meta['configs'][f'{name}_{opt}'] = dict(config=rel(c), throws=len(ths), parameters=dim, population=size, budget=budget, variant=variant)
-    for variant in variants:
-        ths = [th for th in meta['variants'][variant]['throws'] if th['clip'] in F['holdouts'] and 'window_rows' in th]
-        fit_config(out / 'configs' / f'holdout_{variant}.yaml', out / 'observations' / f'hand_throws_{variant}.npz', out / 'fits' / 'holdout' / variant, ths, 'eki', 64, 64,
-                   F['workers'])
-    if week8_options():   # recorded only when something is switched on: the default plan.json stays the stored one
-        meta['week8_options'] = week8_options()
+        jobs = [('first_pass', p['first_pass']['train'])] + [('second_' + g.replace('/', '_'), cl) for g, cl in p['second_pass'].items()]
+        for name, names in jobs:
+            for variant in VARIANTS:
+                fit = name if variant == 'corr_left' else name + '_right'
+                ths = [th for th in meta['variants'][variant]['throws'] if th['clip'] in names and 'window_rows' in th]   # a variant without a window for a train throw (no slide start in its series) leaves it out
+                if not ths:
+                    continue
+                dim = 1 + 12 * len(ths)
+                ens = int(32 * np.ceil(max(dim + 1, 64) * 1.25 / 32))
+                pop = int(32 * np.ceil(4 * (dim + 1) / 32))
+                budget = int(256 * np.ceil(max(24 * ens, 10 * pop) / 256))
+                size = ens if opt == 'eki' else pop
+                c = out / 'configs' / f'{fit}_{opt}.yaml'
+                fit_config(c, out / 'observations' / f'hand_throws_{variant}.npz', out / 'fits' / fit / opt, ths, opt, size, budget, obj)
+                meta['configs'][f'{fit}_{opt}'] = dict(config=rel(c), throws=len(ths), parameters=dim, population=size, budget=budget, variant=variant, observation=observation)
+    if cylinder and meta['configs']:
+        print(f"NOTE {obj['name']}: a cylinder, fitted on positions only whatever friction.observation says (its spin about the axis is not observable): "
+              f"{', '.join(sorted({k.rsplit('_', 1)[0] for k in meta['configs']}))}", flush=True)
+    meta['options'] = options()
     write_json(out / 'plan.json', meta)
     return meta
 
@@ -484,7 +454,7 @@ def in_simple(cmd, timeout):
     if not running:
         subprocess.run(['docker', 'start', name], check=True, capture_output=True)
     env = []
-    if os.environ.get('PERCEPTION_CONFIG'):   # the container-side steps (forecast) read the same config as the host; a path under Perception/ is translated to the mount
+    if os.environ.get('PERCEPTION_CONFIG'):   # the container-side predict step reads the same config as the host; a path under Perception/ is translated to the mount
         c = Path(os.environ['PERCEPTION_CONFIG']).resolve()
         env = ['-e', f'PERCEPTION_CONFIG={ws}/{c.relative_to(ROOT)}' if c.is_relative_to(ROOT) else f'PERCEPTION_CONFIG={c}']
     try:
@@ -505,6 +475,13 @@ def fit_names(out):
     plan_ = json.loads((out / 'plan.json').read_text()) if (out / 'plan.json').exists() else {}
     staged = json.loads((out / 'tray_fit' / 'staged.json').read_text()) if (out / 'tray_fit' / 'staged.json').exists() else []
     return list(plan_.get('configs', {})) + [r['configs'][o] for r in staged if r.get('status') == 'staged' and 'sha1' in r for o in ('eki', 'cem')]
+
+
+def sha1_of(*files):
+    h = hashlib.sha1()
+    for f in files:
+        h.update(Path(f).read_bytes())
+    return h.hexdigest()
 
 
 def run_fits(out, names):
@@ -529,11 +506,13 @@ def run_fits(out, names):
 
 def fit_checks(out):
     """Friction checks of every fit in DIR/fits and of every staged tray fit fitted on its staged files (thresholds: checks in the config; a
-    WARNING when there was no fit to check): each throw's fit error (position and rotation RMS); EKI
-    against CEM on the same throws, both the friction and the final cost (both report the best candidate of the same whitened cost, so the
-    clearly higher cost is a search that did not get as far, and its result is the one to distrust); and each fit's friction against the plain
-    deceleration estimate of its throws (median decel_mu of plan.json: constant deceleration fitted to the measured positions, no simulator;
-    a tray fit against the model-free mu_k of its slide in trays.json)."""
+    WARNING when there was no fit to check): each throw's fit error (position and rotation RMS; with friction.observation position_only the
+    rotation is not fitted, so it warns); EKI against CEM on the same throws, both the friction and the final cost (both report the best
+    candidate of the same whitened cost, so the clearly higher cost is a search that did not get as far, and its result is the one to distrust);
+    each fit's friction against the plain deceleration estimate of its throws (median decel_mu of plan.json: constant deceleration fitted to
+    the measured positions, no simulator; a tray fit against the model-free mu_k of its slide in trays.json); the left against the right
+    camera; the object inside the image on the fit window; two_view rows that fell back to the surface position; the largest row-time shift;
+    and from the predictions the leave-one-out stop error and the mid-slide stop error."""
     from common import check
     K, out = CFG['checks'], Path(out)
     plan = json.loads((out / 'plan.json').read_text()) if (out / 'plan.json').exists() else {}
@@ -588,102 +567,124 @@ def fit_checks(out):
                              if dec else 'not checked (no deceleration estimate in plan.json)',
                              f"at most {K['fit_vs_deceleration']:g} apart", f"{rel(out / 'plan.json')} (decel_mu per throw) and {rel(where[name] / opt)}",
                              f'{name}/{opt}', 'fits', x=None if md is None else round(s['friction'] - md, 4)))
-    return res + option_checks(out, plan, fits, where)
-
-
-def option_checks(out, plan, fits, where):
-    """Check lines of the week-8 options, only for the ones switched on (the plan records them in week8_options): the two cameras' frictions
-    (cameras: both), rows on the image border and landing rows (plan options), two_view rows that fell back to the surface position, the largest
-    row-time shift applied, and the held-out sliding-distance error of the forecast (forecast.heldout: leave_one_out)."""
-    from common import check
-    K, res = CFG['checks'], []
-    opts = plan.get('week8_options', {})
-    if not opts:
-        return res
+        r = fits.get(name + '_right', {})
+        for opt in ('eki', 'cem'):
+            if opt in by and opt in r:
+                d = by[opt]['friction'] - r[opt]['friction']
+                res.append(check('left and right camera frictions agree', abs(d) <= K['cameras_friction_difference'],
+                                 f"left {by[opt]['friction']:.3f}, right {r[opt]['friction']:.3f} (left minus right {d:+.3f})", f"within {K['cameras_friction_difference']:g} of each other",
+                                 rel(where[name]), f'{name}/{opt}', 'fits', x=round(d, 4)))
     look = rel(out / 'plan.json')
-    if opts.get('cameras') == 'both':
-        for name, by in sorted(fits.items()):
-            r = fits.get(name + '_right', {})
-            for opt_ in ('eki', 'cem'):
-                if opt_ in by and opt_ in r:
-                    d = by[opt_]['friction'] - r[opt_]['friction']
-                    res.append(check('left and right camera frictions agree', abs(d) <= K['cameras_friction_difference'],
-                                     f"left {by[opt_]['friction']:.3f}, right {r[opt_]['friction']:.3f} (left minus right {d:+.3f})", f"within {K['cameras_friction_difference']:g} of each other",
-                                     rel(where[name]), f'{name}/{opt_}', 'fits', x=round(d, 4)))
+    opts = plan.get('options', {})
     pl = plan.get('plan', {})
     fitted = set(pl.get('first_pass', {}).get('train', [])) | {c for cl in pl.get('second_pass', {}).values() for c in cl}   # the throws the fits use
     ths = [th for v in plan.get('variants', {}).values() for th in v['throws'] if th.get('usable') and th['clip'] in fitted]
-    if opts.get('border_check'):
+    if ths:
         bad = [(th['clip'], th['border_rows']) for th in ths if any((n or 0) > K['border_rows'] for n in (th.get('border_rows') or {}).values())]
-        res.append(check('box inside the image on the fit window', not bad, f"{len(bad)} usable throw-variants with border rows" + (': ' + ', '.join(f'{c} {b}' for c, b in bad[:3]) if bad else ''),
+        res.append(check('object inside the image on the fit window', not bad, f"{len(bad)} usable throw-variants with border rows" + (': ' + ', '.join(f'{c} {b}' for c, b in bad[:3]) if bad else ''),
                          f"at most {K['border_rows']} rows touching the border per camera", look, None, 'throws', x=len(bad)))
-    if opts.get('landing'):
-        n = [(th['clip'], th['landing_rows']) for th in ths if th.get('landing_rows')]
-        res.append(check('landing rows kept out of the start state', all(b <= K['landing_rows'] for _, b in n), f"{len(n)} usable throw-variants with landing rows" + (': ' + ', '.join(f'{c} {b}' for c, b in n[:3]) if n else ''),
-                         f"at most {K['landing_rows']} per throw (more means the slide label starts in the flight)", look, None, 'throws', x=len(n)))
     if opts.get('positions') == 'two_view':
         sh = [th['two_view_fallback_rows'] / max(1, th['window_accepted']) for th in ths if 'two_view_fallback_rows' in th]
         res.append(check('two-view rows with both cameras', not sh or max(sh) <= K['two_view_fallback_share'], f"largest share of window rows that fell back to the surface position {max(sh):.2f}" if sh else 'no throws',
                          f"at most {K['two_view_fallback_share']:g}", look, None, 'throws', x=max(sh) if sh else None))
-    if opts.get('row_time_ms_per_row'):
+    if opts:
         shift = abs(opts['row_time_ms_per_row']) * max(abs(479 - opts['row_time_reference_row']), opts['row_time_reference_row'])
         res.append(check('row-time correction applied', shift <= K['row_time_shift_ms'], f"{opts['row_time_ms_per_row']} ms per row about row {opts['row_time_reference_row']}: up to {shift:.1f} ms of shift",
-                         f"a measured value (prep_lab/row_time.py), shifts under {K['row_time_shift_ms']:g} ms", look, None, 'stage', x=shift))
+                         f"a measured value, shifts under {K['row_time_shift_ms']:g} ms", look, None, 'stage', x=shift))
     pj = out / 'fits' / 'predictions.json'
-    if (opts.get('forecast') or {}).get('heldout') == 'leave_one_out' and pj.exists():
-        for variant, r in json.loads(pj.read_text()).items():
-            s = (r.get('heldout_loo') or {}).get('summary') if isinstance(r, dict) else None
+    if pj.exists():
+        for key, r in json.loads(pj.read_text()).items():
+            if not isinstance(r, dict) or 'stop_prediction' not in r:
+                continue
+            s = r['stop_prediction']['summary']
             if s:
-                res.append(check('held-out sliding distance (leave one throw out)', s['mean_abs_pct'] <= K['heldout_travel_pct'],
-                                 f"{s['n']} throws: median {s['median_pct']:+.1f} %, mean |error| {s['mean_abs_pct']:.1f} % of the travel (start {s['start']})",
-                                 f"mean |error| at most {K['heldout_travel_pct']:g} %", rel(pj), variant, 'variants', x=s['mean_abs_pct']))
+                res.append(check('stop prediction (leave one throw out)', s['mean_abs_pct'] <= K['heldout_travel_pct'],
+                                 f"{s['n']} throws: median {s['median_pct']:+.1f} %, mean |error| {s['mean_abs_pct']:.1f} % of the slide distance ({s['start_frames']} start frames)",
+                                 f"mean |error| at most {K['heldout_travel_pct']:g} %", rel(pj), key, 'fits', x=s['mean_abs_pct']))
+            s = r['mid_slide']['summary']
+            if s and s.get('n'):
+                res.append(check('mid-slide test (start half way, frames up to the split only)', s['mean_abs_pct'] <= K['mid_slide_pct'],
+                                 f"{s['n']} throws: median {s['median_pct']:+.1f} %, mean |error| {s['mean_abs_pct']:.1f} % of the remaining distance, path rms median {s['path_rms_median_mm']:.1f} mm",
+                                 f"mean |error| at most {K['mid_slide_pct']:g} %", rel(pj), key, 'fits', x=s['mean_abs_pct']))
     return res
 
 
-# --------------------------------------------------------------------------------------------------------------------- forecasts (container side)
+# --------------------------------------------------------------------------------------------------------------------- predictions (container side)
+ARRAYS = ('times_obs', 'p_obs', 'q_obs', 'err_m', 'err_xy_m', 'rot_err_deg', 't_sim', 'p_sim', 'q_sim', 'v_sim', 'w_sim', 'p_sim_at_obs', 'q_sim_at_obs')
+
+
+def start_frames():
+    """forecast.start_frames: the first n accepted slide frames the start speed is fitted over."""
+    return int(F['forecast']['start_frames'])
+
+
 def stop_of(t, xy, final):
     d = np.linalg.norm(xy - final, axis=1)
     out = np.flatnonzero(d >= R_STOP_M)
     return float(t[min(0 if not len(out) else out[-1] + 1, len(t) - 1)])
 
 
-def simulate(V, cfg, mu, state, th, extra_s=1.0):
-    """Rollout past the observed window (to see the simulated stop), sampled at the capture times; table frame; errors in mm, deg, s."""
-    times, qs = V.rollout(cfg, mu, state, th['times'][-1] + extra_s)
-    p, R = V.sample(times, qs, th['times'])
-    dr = (R.inv() * V.Rotation.from_quat(th['quaternions'])).as_rotvec()
-    obs = th['positions']
-    rest = obs[-5:, :2].mean(0)   # the window ends rest_kept_s after the last slide row: its last samples are at rest
-    t_obs, t_sim = stop_of(th['times'], obs[:, :2], rest), stop_of(times, qs[:, :2], qs[-1, :2])
+def slide_line(th):
+    """The slide line of a throw: the rest position (median of the window's rest rows, i.e. from rest_time_s on; the last five rows when the
+    throw carries no rest time), the unit vector u from the first frame to it in the table plane, and the number of frames before the rest."""
+    t, P = th['times'], th['positions']
+    rest = (t - t[0] >= th['rest_time_s'] - 1e-6) if th.get('rest_time_s') is not None else np.arange(len(t)) >= len(t) - 5
+    if rest.sum() < 2:
+        rest = np.arange(len(t)) >= len(t) - 2
+    rest_pos = np.median(P[rest, :2], 0)
+    u = rest_pos - P[0, :2]
+    u = u / np.linalg.norm(u) if np.linalg.norm(u) > 1e-6 else np.array([1.0, 0.0])
+    return rest_pos, u, int((~rest).sum())
+
+
+def simulate(V, cfg, mu, state, th, extra_s=1.0, start=0):
+    """Rollout from `state` at the throw's frame `start` past the observed window (to see the simulated stop), sampled at the capture times from
+    that frame on; table frame; errors in mm, deg, s. The stop is scored along the slide line (slide_line): stop_along_mm = where the simulated
+    box stopped minus the observed rest, along the slide (+ = too far), travel_error_pct = the same in % of the observed distance from the
+    start frame to the rest. The dense series (every 5 ms) also carry the orientation and the velocities, for the per-throw plots."""
+    t_obs = th['times'][start:] - th['times'][start]
+    obs, Q = th['positions'][start:], th['quaternions'][start:]
+    times, qs, vs = V.rollout(cfg, mu, state, t_obs[-1] + extra_s, velocities=True)
+    p, R = V.sample(times, qs, t_obs)
+    dr = (R.inv() * V.Rotation.from_quat(Q)).as_rotvec()
+    rest, u, _ = slide_line(th)
+    w = np.array([-u[1], u[0]])
+    d_obs, d_sim = float((rest - obs[0, :2]) @ u), float((qs[-1, :2] - obs[0, :2]) @ u)
+    t_o, t_s = stop_of(t_obs, obs[:, :2], rest), stop_of(times, qs[:, :2], qs[-1, :2])
     err = np.linalg.norm(p - obs, axis=1)
     rot = np.degrees(np.linalg.norm(dr, axis=1))
-    return dict(times_obs=th['times'], err_m=err, err_xy_m=np.linalg.norm(p[:, :2] - obs[:, :2], axis=1), rot_err_deg=rot, t_sim=times[::5], p_sim=qs[::5, :3], p_obs=obs,
+    return dict(times_obs=t_obs, err_m=err, err_xy_m=np.linalg.norm(p[:, :2] - obs[:, :2], axis=1), rot_err_deg=rot, t_sim=times[::5], p_sim=qs[::5, :3], q_sim=qs[::5, 3:7],
+                v_sim=vs[::5, :3], w_sim=vs[::5, 3:], p_obs=obs, q_obs=Q, p_sim_at_obs=p, q_sim_at_obs=R.as_quat(),
                 metrics=dict(rms_position_mm=round(float(np.sqrt(np.mean(err ** 2))) * 1000, 2), max_position_mm=round(float(err.max()) * 1000, 2),
                              rms_rotation_deg=round(float(np.sqrt(np.mean(rot ** 2))), 2), stop_position_error_mm=round(float(np.linalg.norm(qs[-1, :2] - rest)) * 1000, 2),
-                             stop_time_obs_s=round(t_obs, 3), stop_time_sim_s=round(t_sim, 3), stop_time_error_s=round(t_sim - t_obs, 3),
-                             travel_obs_mm=round(float(np.linalg.norm(rest - obs[0, :2])) * 1000, 1),
-                             travel_sim_mm=round(float(np.linalg.norm(qs[-1, :2] - state['position'][:2])) * 1000, 1),
+                             stop_along_mm=round((d_sim - d_obs) * 1000, 2), stop_across_mm=round(float((qs[-1, :2] - rest) @ w) * 1000, 2),
+                             stop_time_obs_s=round(t_o, 3), stop_time_sim_s=round(t_s, 3), stop_time_error_s=round(t_s - t_o, 3),
+                             travel_obs_mm=round(d_obs * 1000, 1), travel_sim_mm=round(d_sim * 1000, 1),
+                             travel_error_pct=round((d_sim - d_obs) / d_obs * 100, 2) if d_obs > 0.02 else None,
                              sim_still_moving_at_end=bool(np.linalg.norm(qs[-1, :2] - qs[-50, :2]) > 1e-4)))
 
 
-def measured_start(V, cfg, th):
-    """Start state of a throw as measured (first plausible slide sample, local-fit velocities), lifted out of the table if a corner lies below it."""
-    g = V.initial_guess(th)
-    lv = V.lowest_vertex_z(g['position'], g['quaternion'], cfg['box']['dimensions_m'])
+def lifted(V, cfg, g):
+    """A start state lifted out of the table when a corner of the object lies below it (the simulator rejects a penetrating start)."""
+    lv = V.lowest_vertex_z(g['position'], g['quaternion'], cfg['box']['dimensions_m'], cfg['box'].get('shape'))
     return dict(g, position=g['position'] + np.r_[0, 0, max(0., -lv)]), max(0., -lv), g
 
 
-def cd3_start(V, cfg, th, mu):
-    """Week-8 option forecast.start: cd3. Start state at the first accepted slide frame from the first three frames with the braking of friction
-    mu taken into account: along the slide (the line from the first frame to the rest position) s = v0 t - mu g t^2 / 2, v0 the one free parameter;
-    across it a line through the three frames; the angular velocity from the first and third orientations; position and orientation of the first
-    frame, lifted out of the table like the measured start. Never a finite difference or a line fit along the slide (both read a decelerating
-    box 12-39 % slow)."""
-    t = th['times'][:3] - th['times'][0]
-    P, Q = th['positions'][:3], th['quaternions'][:3]
-    rest = th['positions'][-5:, :2].mean(0)
-    u = rest - P[0, :2]
-    u = u / np.linalg.norm(u) if np.linalg.norm(u) > 1e-6 else np.array([1.0, 0.0])
+def measured_start(V, cfg, th):
+    """Start state of a throw as measured (first plausible slide sample, local-fit velocities), lifted out of the table."""
+    return lifted(V, cfg, V.initial_guess(th))
+
+
+def cd_start(V, cfg, th, mu, n=None):
+    """The stop prediction's start state at the first accepted slide frame, from the first n frames (forecast.start_frames) with the braking of
+    friction mu taken into account: along the slide line s = v0 t - mu g t^2 / 2 with v0 the one free parameter (least squares through the
+    first frame); across it a line through the n frames; the angular velocity from the first and the n-th orientation; position and
+    orientation of the first frame, lifted out of the table. Never a finite difference or a line fit along the slide (both read a decelerating
+    box 12-39 % slow: results/tests/stop_prediction)."""
+    n = n or start_frames()
+    t = th['times'][:n] - th['times'][0]
+    P, Q = th['positions'][:n], th['quaternions'][:n]
+    rest, u, _ = slide_line(th)
     w = np.array([-u[1], u[0]])
     s, c = (P[:, :2] - P[0, :2]) @ u, (P[:, :2] - P[0, :2]) @ w
     a = mu * cfg['gravity_m_s2']
@@ -691,109 +692,137 @@ def cd3_start(V, cfg, th, mu):
     v_across = float(np.polyfit(t, c, 1)[0]) if len(t) > 1 else 0.0
     k = len(t) - 1
     wv = (V.Rotation.from_quat(Q[k]) * V.Rotation.from_quat(Q[0]).inv()).as_rotvec() / t[k] if k > 0 and t[k] > 0 else np.zeros(3)
-    g = dict(position=P[0].copy(), quaternion=Q[0].copy(), linear_velocity=np.r_[v_along * u + v_across * w, 0.0], angular_velocity=wv)
-    lv = V.lowest_vertex_z(g['position'], g['quaternion'], cfg['box']['dimensions_m'])
-    return dict(g, position=g['position'] + np.r_[0, 0, max(0., -lv)]), max(0., -lv), g
+    return lifted(V, cfg, dict(position=P[0].copy(), quaternion=Q[0].copy(), linear_velocity=np.r_[v_along * u + v_across * w, 0.0], angular_velocity=wv))
+
+
+def mid_start(V, cfg, th, mu):
+    """The mid-slide test's start: the frame m nearest to half the slide distance (at least the third frame, m = 2), its own position and
+    orientation; the speed along the slide from a least-squares fit of s(t) = s0 + v0 t - mu g t^2 / 2 to frames 0..m only, taken at frame
+    m; across the slide the slope of a line through frames 0..m; the angular velocity from frames max(0, m - 2) and m. Nothing after frame m
+    is used. Returns (state, lift, m, info), or None when no frame is left after the split."""
+    rest, u, n_mov = slide_line(th)
+    t = th['times'] - th['times'][0]
+    P, Q = th['positions'], th['quaternions']
+    w = np.array([-u[1], u[0]])
+    s, c = (P[:, :2] - P[0, :2]) @ u, (P[:, :2] - P[0, :2]) @ w
+    total = float((rest - P[0, :2]) @ u)
+    m = max(2, int(np.argmin(np.abs(s[:max(n_mov, 1)] - 0.5 * total))))
+    if m >= len(t) - 1:
+        return None
+    tt, a = t[:m + 1], mu * cfg['gravity_m_s2']
+    A = np.c_[np.ones(m + 1), tt]
+    s0, v0 = np.linalg.lstsq(A, s[:m + 1] + 0.5 * a * tt ** 2, rcond=None)[0]
+    resid = A @ [s0, v0] - 0.5 * a * tt ** 2 - s[:m + 1]
+    v_along, v_across = float(v0 - a * t[m]), float(np.polyfit(tt, c[:m + 1], 1)[0])
+    k = max(0, m - 2)
+    wv = (V.Rotation.from_quat(Q[m]) * V.Rotation.from_quat(Q[k]).inv()).as_rotvec() / (t[m] - t[k]) if t[m] > t[k] else np.zeros(3)
+    st, lift, g = lifted(V, cfg, dict(position=P[m].copy(), quaternion=Q[m].copy(), linear_velocity=np.r_[v_along * u + v_across * w, 0.0], angular_velocity=wv))
+    info = dict(split_frame=m, frames_used=m + 1, moving_frames=n_mov, frames_after=len(t) - 1 - m, t_split_s=round(float(t[m]), 4), split_distance_mm=round(float(s[m]) * 1000, 1),
+                slide_distance_mm=round(total * 1000, 1), speed_m_s=round(float(np.hypot(v_along, v_across)), 4), fit_residual_rms_mm=round(float(np.sqrt(np.mean(resid ** 2))) * 1000, 2))
+    return st, lift, m, info
 
 
 def one_parameter_fit(V, cfg, th):
     """Friction of one throw alone: the bounded scalar search of the in-plane position error over the window from the measured start (a coarse
-    grid first, so that a local minimum does not catch the search), used by the leave-one-throw-out forecast."""
+    grid first, so that a local minimum does not catch the search), used by the leave-one-throw-out predictions. When the fit config fits the
+    rotation (observation_weights.rotation_rad below 1e5: friction.observation position_and_rotation), the rotation error enters with the fit's
+    own weights, |dp_xy|^2 + (position_m / rotation_rad)^2 |rotvec|^2 per row; with the rotation weight off the cost is the position error alone."""
     from scipy.optimize import minimize_scalar
     st, _, _ = measured_start(V, cfg, th)
     lo, hi = cfg['friction']['bounds']
     obs = th['positions'][:, :2]
+    w = cfg['observation_weights']
+    rot = w['rotation_rad'] < 1e5
+    Q = V.Rotation.from_quat(th['quaternions'])
 
     def cost(mu):
         times, qs = V.rollout(cfg, mu, st, th['times'][-1] + 0.2)
-        p, _ = V.sample(times, qs, th['times'])
-        return float(np.mean(np.sum((p[:, :2] - obs) ** 2, 1)))
+        p, R = V.sample(times, qs, th['times'])
+        c = float(np.mean(np.sum((p[:, :2] - obs) ** 2, 1)))
+        if rot:
+            c += float(np.mean(np.sum((R.inv() * Q).as_rotvec() ** 2, 1))) * (w['position_m'] / w['rotation_rad']) ** 2
+        return c
     grid = np.linspace(lo, hi, 20)
     m0 = grid[int(np.argmin([cost(m) for m in grid]))]
     r = minimize_scalar(cost, bounds=(max(lo, m0 - 0.06), min(hi, m0 + 0.06)), method='bounded', options=dict(xatol=1e-3))
     return float(r.x)
 
 
-def start_state(V, cfg, th, mu):
-    """The forecast's start state: the measured one (today) or cd3 (week-8 option forecast.start)."""
-    return cd3_start(V, cfg, th, mu) if (F.get('forecast') or {}).get('start', 'measured') == 'cd3' else measured_start(V, cfg, th)
+def pct_summary(e, **extra):
+    e = np.array([x for x in e if x is not None and np.isfinite(x)])
+    return dict(n=int(len(e)), median_pct=round(float(np.median(e)), 2), mean_abs_pct=round(float(np.mean(np.abs(e))), 2), p5_pct=round(float(np.percentile(e, 5)), 2),
+                p95_pct=round(float(np.percentile(e, 95)), 2), **extra) if len(e) else None
 
 
-def heldout_loo(V, out, fitname):
-    """Week-8 option forecast.heldout: leave_one_out. Every training throw of the first-pass fit predicted with the median friction of the OTHER
-    throws' one-parameter fits and the start state of forecast.start; the error of the predicted sliding distance in % of the observed travel."""
+def predictions(V, out, fitname, plan):
+    """Stop prediction and mid-slide test of the training throws of one fit (one camera), each throw with the median friction of the OTHER
+    throws' one-parameter fits (leave one out), so that no throw predicts itself. Stop prediction: start at the first slide frame (cd_start),
+    one simulation to the stop, error = stop_along_mm in % of the slide distance. Mid-slide test: start at the frame nearest to half the slide
+    distance with the frames up to it only (mid_start), one simulation to the stop, scored on the frames after the split (path rms) and at the
+    stop (% of the remaining distance). Throws without a plausible rest row in their window are not evaluated (their slide distance is unknown)
+    and do not enter the medians. Returns the records and the arrays for the per-throw plots."""
     c2 = V.load_config(str(out / 'configs' / f'{fitname}_eki.yaml'))
-    ths = V.load_throws(c2)
+    pth = {t['clip']: t for t in plan['variants'][plan['configs'][f'{fitname}_eki']['variant']]['throws']}
+    ths, skipped = [], {}
+    for th in V.load_throws(c2):
+        e = pth.get(th['name'], {})
+        if not e.get('rest_plausible') or e.get('rest_time_s') is None:
+            skipped[th['name']] = 'no plausible rest row in the window: the slide distance is unknown'
+            continue
+        th['rest_time_s'] = float(e['rest_time_s'])
+        ths.append(th)
     mus = {th['name']: one_parameter_fit(V, c2, th) for th in ths}
-    per = {}
+    stop, mid, arrays, n = {}, {}, {}, start_frames()
     for th in ths:
-        others = [m for n, m in mus.items() if n != th['name']]
+        others = [m for k, m in mus.items() if k != th['name']]
         if len(others) < 2:
+            skipped[th['name']] = 'fewer than 2 other throws to take the friction from'
             continue
         mu = float(np.median(others))
-        st, lift, _ = start_state(V, c2, th, mu)
-        m = simulate(V, c2, mu, st, th)['metrics']
-        per[th['name']] = dict(mu_own=round(mus[th['name']], 4), mu_others=round(mu, 4), travel_obs_mm=m['travel_obs_mm'], travel_sim_mm=m['travel_sim_mm'],
-                               travel_error_pct=round((m['travel_sim_mm'] - m['travel_obs_mm']) / m['travel_obs_mm'] * 100, 2) if m['travel_obs_mm'] > 20 else None,
-                               stop_position_error_mm=m['stop_position_error_mm'], start_lift_mm=round(lift * 1000, 2))
-    e = np.array([v['travel_error_pct'] for v in per.values() if v['travel_error_pct'] is not None])
-    summ = dict(n=int(len(e)), median_pct=round(float(np.median(e)), 2), mean_abs_pct=round(float(np.mean(np.abs(e))), 2), p5_pct=round(float(np.percentile(e, 5)), 2),
-                p95_pct=round(float(np.percentile(e, 95)), 2), start=(F.get('forecast') or {}).get('start', 'measured'),
-                rule='friction of each throw = median of the other throws\' one-parameter fits (bounded search, measured start); distance from the start frame to the rest') if len(e) else None
-    return dict(throws=per, summary=summ, one_parameter_fits=mus)
+        st, lift, _ = cd_start(V, c2, th, mu, n)
+        s = simulate(V, c2, mu, st, th)
+        stop[th['name']] = dict(mu_own=round(mus[th['name']], 4), mu_others=round(mu, 4), start_frames=n, start_lift_mm=round(lift * 1000, 2), **s['metrics'])
+        arrays.update({f"stop/{th['name']}/{k}": s[k] for k in ARRAYS})
+        ms = mid_start(V, c2, th, mu)
+        if ms is None:
+            mid[th['name']] = dict(status='not evaluated: no frame after the split')
+            continue
+        st, lift, m, info = ms
+        s = simulate(V, c2, mu, st, th, start=m)
+        mid[th['name']] = dict(mu_others=round(mu, 4), **info, start_lift_mm=round(lift * 1000, 2), **s['metrics'])
+        arrays.update({f"mid/{th['name']}/{k}": s[k] for k in ARRAYS})
+        arrays[f"mid/{th['name']}/split_frame"] = np.array(m)
+    ms_ = [v for v in mid.values() if 'travel_error_pct' in v]
+    return dict(stop_prediction=dict(rule='start at the first slide frame; speed from the first start_frames frames with the other throws\' friction (constant deceleration); '
+                                          'one simulation to the stop; error = stop along the slide in % of the slide distance (+ = too far)',
+                                     summary=pct_summary([v['travel_error_pct'] for v in stop.values()], start_frames=n), throws=stop),
+                mid_slide=dict(rule='split at the frame nearest to half the slide distance (at least the third frame); position and orientation of that frame, speed from '
+                                    'frames 0..split with the other throws\' friction; one simulation to the stop; error = stop along the slide in % of the remaining '
+                                    'distance, path rms over the frames after the split',
+                               summary=dict(pct_summary([v['travel_error_pct'] for v in ms_]) or dict(n=0), path_rms_median_mm=round(float(np.median([v['rms_position_mm'] for v in ms_])), 2) if ms_ else None),
+                               throws=mid),
+                one_parameter_fits={k: round(v, 4) for k, v in mus.items()}, not_evaluated=skipped), arrays
 
 
-def forecast(out):
-    """Inside the SIMPLE container: (1) held-out throws of each variant forecast from their measured start with each fitted friction, no retuning;
-    (2) training throws forecast the same way (diagnostic) and re-simulated from their FITTED states past the window. Writes
-    fits/predictions_<variant>.npz and fits/predictions.json. Week-8 options (friction.forecast): start cd3 instead of the measured start,
-    and the leave-one-throw-out sliding-distance error of the training throws (heldout_loo per variant)."""
+def predict(out):
+    """Inside the SIMPLE container: the stop prediction and the mid-slide test of the training throws of every EKI fit (predictions). Writes
+    fits/predictions.json (keyed <fit>|<variant>) and fits/predictions_<fit>_<variant>.npz (the series behind reports.prediction_series)."""
     sys.path.insert(0, str(ROOT / 'scripts'))
     import video_sysid as V
     out, res = Path(out), {}
-    fc = F.get('forecast') or {}
-    for variant, fitname in fits_of_variant().items():
-        hc = out / 'configs' / f'holdout_{variant}.yaml'
-        fits = {o: out / 'fits' / fitname / o / 'summary.json' for o in ('eki', 'cem')}
-        if not hc.exists() or not all(f.exists() for f in fits.values()):
-            if fc.get('heldout', 'configured') == 'leave_one_out' and fits['eki'].exists():   # no held-out config or no CEM fit: the leave-one-out part alone
-                res[variant] = dict(status='configured held-out forecast not evaluated (fit or held-out config missing)', heldout_loo=heldout_loo(V, out, fitname))
-            else:
-                res[variant] = dict(status='not evaluated (fit or held-out config missing)')
+    plan = json.loads((out / 'plan.json').read_text())
+    for name, c in plan['configs'].items():
+        if not name.endswith('_eki'):
             continue
-        cfg = V.load_config(str(hc))
-        mus = {o: json.loads(f.read_text())['friction'] for o, f in fits.items()}
-        arrays, r_ = {}, dict(frictions=mus, holdout={}, train={}, train_from_measured_start={})
-        for th in V.load_throws(cfg):
-            st, lift, _ = start_state(V, cfg, th, mus['eki'])
-            r_['holdout'][th['name']] = dict(start_lift_mm=round(lift * 1000, 2), rows=int(th['rows']), duration_s=round(float(th['times'][-1]), 3))
-            for o, mu in mus.items():
-                s = simulate(V, cfg, mu, st, th)
-                r_['holdout'][th['name']][o] = s['metrics']
-                for k in ('times_obs', 'err_m', 'err_xy_m', 'rot_err_deg', 't_sim', 'p_sim', 'p_obs'):
-                    arrays[f'holdout/{th["name"]}/{o}/{k}'] = s[k]
-        for o in ('eki', 'cem'):
-            c2 = V.load_config(str(out / 'configs' / f'{fitname}_{o}.yaml'))
-            summ = json.loads(fits[o].read_text())
-            states = {t['name']: t['initial_state'] for t in summ['throws']}
-            for th in V.load_throws(c2):
-                st, _, g = measured_start(V, c2, th)
-                s = simulate(V, c2, summ['friction'], st, th)
-                s0 = states[th['name']]
-                s['metrics'].update(start_speed_measured=round(float(np.linalg.norm(g['linear_velocity'][:2])), 3),
-                                    start_speed_fitted=round(float(np.linalg.norm(np.array(s0['linear_velocity_m_s'])[:2])), 3),
-                                    start_velocity_change_m_s=round(float(np.linalg.norm(np.array(s0['linear_velocity_m_s']) - g['linear_velocity'])), 3),
-                                    start_position_change_mm=round(float(np.linalg.norm(np.array(s0['position_m']) - g['position'])) * 1000, 1))
-                r_['train_from_measured_start'].setdefault(th['name'], {})[o] = s['metrics']
-                fitted = dict(position=np.array(s0['position_m']), quaternion=np.array(s0['quaternion_xyzw']), linear_velocity=np.array(s0['linear_velocity_m_s']),
-                              angular_velocity=np.array(s0['angular_velocity_rad_s']))
-                s = simulate(V, c2, summ['friction'], fitted, th)
-                r_['train'].setdefault(th['name'], {})[o] = s['metrics']
-                arrays[f'train/{th["name"]}/{o}/t_sim'], arrays[f'train/{th["name"]}/{o}/p_sim'] = s['t_sim'], s['p_sim']
-        np.savez_compressed(out / 'fits' / f'predictions_{variant}.npz', **arrays)
-        if fc.get('heldout', 'configured') == 'leave_one_out':
-            r_['heldout_loo'] = heldout_loo(V, out, fitname)
-        res[variant] = r_
+        fitname, variant = name[:-4], c['variant']
+        key = f'{fitname}|{variant}'
+        if not (out / 'fits' / fitname / 'eki' / 'summary.json').exists():
+            res[key] = dict(status='not evaluated (no EKI fit)')
+            continue
+        r_, arrays = predictions(V, out, fitname, plan)
+        print(f"PREDICTIONS {key}: stop {r_['stop_prediction']['summary']}, mid-slide {r_['mid_slide']['summary']}, not evaluated {list(r_['not_evaluated'])}", flush=True)
+        np.savez_compressed(out / 'fits' / f'predictions_{fitname}_{variant}.npz', **arrays)
+        res[key] = r_
     write_json(out / 'fits' / 'predictions.json', res)
 
 
@@ -1244,14 +1273,6 @@ def onset_uncertainty(sl, sigma_deg):
                 tilt_sources_deg=[round(float(x), 1) for x in src])
 
 
-def sha1_of(*files):
-    import hashlib
-    h = hashlib.sha1()
-    for f in files:
-        h.update(Path(f).read_bytes())
-    return h.hexdigest()
-
-
 def tray_stage(clips, out):
     """trays.json (every tray clip, tray_clip) with mu_s per slip onset and mu_k per free slide with their uncertainties, the per-clip series
     (CLIP_FILES tray) and time-series plots (CLIP_FILES tray_plot), and the moving-plane fit inputs (video_sysid) for every robot-held free slide
@@ -1348,7 +1369,8 @@ def tray_stage(clips, out):
         for opt in ('eki', 'cem'):
             c = out / 'configs' / f'tray_{name}_{opt}.yaml'
             fit_config(c, f, out / 'tray_fit' / name / opt, [dict(clip=name, index=0, window_rows=rec['window_rows'])],
-                       opt, T_['ensemble_size'] if opt == 'eki' else T_['population_size'], T_['budget'], T_['workers'], support=support, min_rows=T_['min_slide_samples'])
+                       opt, T_['ensemble_size'] if opt == 'eki' else T_['population_size'], T_['budget'], object_of(), support=support, min_rows=T_['min_slide_samples'],
+                       workers=T_['workers'])
             rec['configs'][opt], rec['sha1'][opt] = c.stem, sha1_of(f, c)
         rec['npz'] = rel(f)
     write_json(out / 'trays.json', dict(camera_tilt_accuracy=accuracy, clips=res, settings=T_, vertical=F['vertical']))
@@ -1393,7 +1415,6 @@ def tray_checks(out):
                              f"at most {1000 * K['tray_onset_bracket_s']:g} ms", look, o['clip'], unit='slips', x=w))
     return res
 
-
-if __name__ == '__main__':   # container side only: python scripts/friction.py forecast DIR
-    if sys.argv[1:2] == ['forecast']:
-        forecast(sys.argv[2])
+if __name__ == '__main__':   # container side only: python scripts/friction.py predict DIR
+    if sys.argv[1:2] == ['predict']:
+        predict(sys.argv[2])
