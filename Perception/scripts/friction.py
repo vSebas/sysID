@@ -719,16 +719,24 @@ def mid_start(V, cfg, th, mu):
 
 def one_parameter_fit(V, cfg, th):
     """Friction of one throw alone: the bounded scalar search of the in-plane position error over the window from the measured start (a coarse
-    grid first, so that a local minimum does not catch the search), used by the leave-one-throw-out predictions."""
+    grid first, so that a local minimum does not catch the search), used by the leave-one-throw-out predictions. When the fit config fits the
+    rotation (observation_weights.rotation_rad below 1e5: friction.observation position_and_rotation), the rotation error enters with the fit's
+    own weights, |dp_xy|^2 + (position_m / rotation_rad)^2 |rotvec|^2 per row; with the rotation weight off the cost is the position error alone."""
     from scipy.optimize import minimize_scalar
     st, _, _ = measured_start(V, cfg, th)
     lo, hi = cfg['friction']['bounds']
     obs = th['positions'][:, :2]
+    w = cfg['observation_weights']
+    rot = w['rotation_rad'] < 1e5
+    Q = V.Rotation.from_quat(th['quaternions'])
 
     def cost(mu):
         times, qs = V.rollout(cfg, mu, st, th['times'][-1] + 0.2)
-        p, _ = V.sample(times, qs, th['times'])
-        return float(np.mean(np.sum((p[:, :2] - obs) ** 2, 1)))
+        p, R = V.sample(times, qs, th['times'])
+        c = float(np.mean(np.sum((p[:, :2] - obs) ** 2, 1)))
+        if rot:
+            c += float(np.mean(np.sum((R.inv() * Q).as_rotvec() ** 2, 1))) * (w['position_m'] / w['rotation_rad']) ** 2
+        return c
     grid = np.linspace(lo, hi, 20)
     m0 = grid[int(np.argmin([cost(m) for m in grid]))]
     r = minimize_scalar(cost, bounds=(max(lo, m0 - 0.06), min(hi, m0 + 0.06)), method='bounded', options=dict(xatol=1e-3))
