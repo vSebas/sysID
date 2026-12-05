@@ -13,7 +13,9 @@ own, and the pose's own position is used. Two corrections are always on:
 - **the depth-colour gap** (`depth_lag`): the depth image shows the box where it was a few milliseconds earlier than the colour image. The gap
   is measured per recording and camera on the recording's own throws (`pipeline.py lag`) and the depth around the box is moved back onto the
   colour mask before the pose stage (`pipeline.py correct`). Without it the right camera's position sits 10-24 mm behind the moving box and
-  the friction comes out 0.03-0.07 too high.
+  the friction comes out 0.03-0.07 too high. On the table the shift is horizontal and height-preserving; on rows in the air (the two cameras'
+  mask-centroid rays cross at least 45 mm above the board plane, no hand label involved) it is the box's 3D displacement from the two-camera
+  track, vertical part included (2026-12-04; stored flight-row poses made before that date predate it, `correct` + `poses` refresh them).
 - **the row time** (`friction.row_time_ms_per_row`): the colour sensor reads its rows one after another, 0.0685 ms per row (measured with a
   100 Hz flash, both cameras), so a box in the lower part of the image is seen later than the frame's time stamp says. Each pose's time is
   shifted by the row the box is on.
@@ -249,7 +251,7 @@ Defined once, in `scripts/common.py` (`CLIP_FILES`); `{view}` = left | right. Th
 | `poses/{view}_lag.npz`, `poses/{view}_lag.json` | poses | Hand throws: FoundationPose register per row on the gap-corrected depth (object-in-own-camera), its run config (resume fingerprint) and progress report. |
 | `poses/{view}.npz`, `poses/{view}.json` | poses | Tray clips: the same registration on the recorded depth (`common.TRAY_KEYS`). |
 | `poses/pose_check.jpg` | poses --pose-check | Check image, see above. |
-| `analysis/{view}_resolved.npz`, `analysis/{view}_corrected.npz` | analyse | World-frame series with D2 symmetry resolved and plausibility labels; the same with the per-camera depth correction (what `friction` reads). |
+| `analysis/{view}_resolved.npz`, `analysis/{view}_corrected.npz` | analyse | World-frame series with D2 symmetry resolved and plausibility labels; the same with the per-camera depth correction (what `friction` reads), plus per row the row-time-corrected capture time (`capture_row_s`) and the depth-free two-camera position of the box with its ray miss (`two_view_xyz`, `two_view_miss_mm`; every row where both cameras have a mask; stored, used by no stage yet). |
 | `analysis/analysis_check.png` | analyse --plot | Check image, see above. |
 | `analysis/tray_{view}.npz`, `analysis/tray_check.jpg`, `analysis/tray.npz`, `analysis/tray_series.png` | analyse, friction --steps trays | Tray clips: floor plane per row, the box in the tray frame, slips, impacts, and their drawings. |
 

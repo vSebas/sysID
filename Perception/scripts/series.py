@@ -104,8 +104,19 @@ def load_clip(rec):
         m['zlow'] = np.array([p[k, 2] - float(np.abs(R[k][2, :]) @ ext) / 2 if ok[k] else np.nan for k in range(n)])
         m['ztab'] = np.array([p[k, 2] - ext[m['vert'][k]] / 2 if ok[k] else np.nan for k in range(n)])
         methods[f'FP-{v[0].upper()}'] = m
+    cent = {}   # the mask centroid per row and camera (pixels): the depth-free two-camera position of correct_depth
+    for v in VIEWS:
+        f = clip_file(o, 'masks', v)
+        if f.exists():
+            masks = np.unpackbits(np.load(f)['bits'], axis=1, count=480 * 640).reshape(-1, 480, 640)
+            c = np.full((n, 2), np.nan)
+            for k in range(min(n, len(masks))):
+                if masks[k].any():
+                    ys, xs = np.nonzero(masks[k])
+                    c[k] = xs.mean(), ys.mean()
+            cent[v] = c
     return dict(rec=rec, o=o, meta=meta, tL=tL, tR=tR, clock=clock, n=n, phase=phase, gap=gap, methods=methods, W=W, obj=obj, ext=ext,
-                cams={v: W[v][:3, 3] for v in VIEWS}, rows=z['rows'], run=rec['source'], cal=meta.get('calibration_id'))
+                cams={v: W[v][:3, 3] for v in VIEWS}, rows=z['rows'], run=rec['source'], cal=meta.get('calibration_id'), cent=cent)
 
 
 # --------------------------------------------------------------------------------------------------------------------- plausibility
@@ -352,9 +363,82 @@ def shift_positions(p, cam, delta_mm):
     return p - delta_mm / 1000 * u / np.linalg.norm(u, axis=-1, keepdims=True)
 
 
+def two_view_rows(C, T_by):
+    """Per camera and row: the row-time-corrected capture time (friction.row_time_ms_per_row at the image row of the corrected pose centre, of
+    the mask centroid where there is no pose) and the depth-free two-camera position of the box: the mask centroid corrected by the silhouette
+    offset of the registered box (centroid of the projected mesh box minus its projected centre, when a pose exists), its ray crossed with the
+    other camera's corrected-centroid ray interpolated in time between the bracketing rows (at most 50 ms apart); the midpoint of the shortest
+    segment and its length (the miss). Rows where either camera has no mask get NaN. Stored next to the poses, used by no stage yet."""
+    import cv2
+    F, n = CFG['friction'], C['n']
+    corners = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]) * np.asarray(C['ext']) / 2
+    geo = {}
+    for v in VIEWS:
+        if v not in C.get('cent', {}):
+            continue
+        K, W = np.array(C['meta']['cameras'][v]['K'], float), C['W'][v]
+        R, c = W[:3, :3], W[:3, 3]
+        t0 = np.asarray(C['methods'][f'FP-{v[0].upper()}']['t'], float) if f'FP-{v[0].upper()}' in C['methods'] else (C['tL'] if v == 'left' else C['tR'])
+        px, t_row = np.full((n, 2), np.nan), np.full(n, np.nan)
+        T = T_by.get(v)
+        for k in range(n):
+            cen = C['cent'][v][k]
+            if not np.isfinite(cen).all():
+                continue
+            off, row = np.zeros(2), cen[1]
+            if T is not None and np.isfinite(T[k]).all():
+                pts = np.vstack([corners @ T[k][:3, :3].T + T[k][:3, 3], T[k][:3, 3][None]])
+                pc = (pts - c) @ R
+                if (pc[:, 2] > 0.05).all():
+                    uv = np.c_[K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2], K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]]
+                    M = cv2.moments(cv2.convexHull(uv[:8].astype(np.float32)))
+                    if M['m00'] > 0:
+                        off = np.array([M['m10'] / M['m00'], M['m01'] / M['m00']]) - uv[8]
+                    row = uv[8, 1]
+            px[k] = cen - off
+            t_row[k] = t0[k] + F['row_time_ms_per_row'] * 1e-3 * (row - F['row_time_reference_row'])
+        dirs = np.full((n, 3), np.nan)
+        fin = np.isfinite(px).all(1)
+        if fin.any():
+            d = (R @ (np.linalg.inv(K) @ np.c_[px[fin], np.ones(fin.sum())].T)).T
+            dirs[fin] = d / np.linalg.norm(d, axis=1, keepdims=True)
+        geo[v] = dict(c=c, t=t_row, dirs=dirs)
+    out = {}
+    for v in geo:
+        w = 'right' if v == 'left' else 'left'
+        X, miss = np.full((n, 3), np.nan), np.full(n, np.nan)
+        if w in geo:
+            A, B = geo[v], geo[w]
+            okB = np.isfinite(B['t']) & np.isfinite(B['dirs']).all(1)
+            tB, dB = B['t'][okB], B['dirs'][okB]
+            order = np.argsort(tB)
+            tB, dB = tB[order], dB[order]
+            for k in range(n):
+                if not np.isfinite(A['t'][k]) or len(tB) < 2:
+                    continue
+                j = np.searchsorted(tB, A['t'][k])
+                if j == 0 or j >= len(tB) or tB[j] - tB[j - 1] > 0.05:
+                    continue
+                wgt = (A['t'][k] - tB[j - 1]) / (tB[j] - tB[j - 1])
+                d2 = (1 - wgt) * dB[j - 1] + wgt * dB[j]
+                d2 /= np.linalg.norm(d2)
+                d1, wv = A['dirs'][k], A['c'] - B['c']
+                a, b, cc = d1 @ d1, d1 @ d2, d2 @ d2
+                dd, e = d1 @ wv, d2 @ wv
+                den = a * cc - b * b
+                if abs(den) < 1e-12:
+                    continue
+                s1, s2 = (b * e - cc * dd) / den, (a * e - b * dd) / den
+                p1, p2 = A['c'] + s1 * d1, B['c'] + s2 * d2
+                X[k], miss[k] = 0.5 * (p1 + p2), float(np.linalg.norm(p1 - p2)) * 1000
+        out[v] = dict(t=geo[v]['t'], X=X, miss=miss)
+    return out
+
+
 def correct_depth(C, shifts, write=True):
     """The resolved series of each camera moved toward that camera by its shift (rotations unchanged), from the in-memory analysis (C['d2']);
-    written as the corrected series (CLIP_FILES corrected, in analysis/) when `write`. Returns per camera (corrected poses, accepted, shift)."""
+    written as the corrected series (CLIP_FILES corrected, in analysis/) when `write`, together with the row-time-corrected capture time and
+    the depth-free two-camera position of every row (two_view_rows). Returns per camera (corrected poses, accepted, shift)."""
     out, cal = {}, (C['cal'] or '')[:8]
     for v in VIEWS:
         s = v[0].upper()
@@ -368,15 +452,26 @@ def correct_depth(C, shifts, write=True):
         ok = np.isfinite(T[:, :3, 3]).all(1)
         T[ok, :3, 3] = shift_positions(T[ok, :3, 3], cam, delta)
         out[v] = (T, r['acc'], delta)
-        if not write:
-            continue
-        f = clip_file(C['o'], 'resolved', v)
+    if not write:
+        return out
+    tv = two_view_rows(C, {v: out[v][0] for v in out})
+    for v, (T, acc, delta) in out.items():
+        s, m, r = v[0].upper(), C['methods'][f'FP-{v[0].upper()}'], C['d2'][v[0].upper()]
+        cam, f = C['W'][v][:3, 3], clip_file(C['o'], 'resolved', v)
         z = dict(rows=C['rows'], capture_s=m['t'], d2_index=r['d2'], below_table=C['impl'][f'FP-{s}']['below'], jump=C['impl'][f'FP-{s}']['jump'])
+        x = tv.get(v) or dict(t=np.full(C['n'], np.nan), X=np.full((C['n'], 3), np.nan), miss=np.full(C['n'], np.nan))
         np.savez_compressed(clip_file(C['o'], 'corrected', v, make=True), rows=z['rows'], capture_s=z['capture_s'], poses_world=T,
-                            d2_index=z['d2_index'], accepted=r['acc'], below_table=z['below_table'], jump=z['jump'], shift_mm=np.array(delta),
+                            d2_index=z['d2_index'], accepted=acc, below_table=z['below_table'], jump=z['jump'], shift_mm=np.array(delta),
                             camera_centre_world=cam, calibration_id=np.array(cal), source=np.array(rel(f)),
                             model=np.array('constant range shift toward this camera along the line of sight through each estimate; shift = median table range '
-                                           'error of the raw depth against the calibrated board plane, per camera and calibration; rotations unchanged'))
+                                           'error of the raw depth against the calibrated board plane, per camera and calibration; rotations unchanged'),
+                            capture_row_s=x['t'], two_view_xyz=x['X'], two_view_miss_mm=x['miss'],
+                            two_view_model=np.array('capture_row_s = capture_s + friction.row_time_ms_per_row x (image row of the corrected pose centre, else of the mask '
+                                                    'centroid, - row_time_reference_row), every row with a pose or a mask; two_view_xyz = the box centre from the two '
+                                                    'cameras without depth (mask centroids corrected by the silhouette offset of the registered box, this camera\'s ray '
+                                                    'at capture_row_s crossed with the other camera\'s ray interpolated in time), two_view_miss_mm = the distance between '
+                                                    'the two rays at the crossing; NaN where a camera has no mask or no bracketing rows. Stored for every row, used by no '
+                                                    'stage yet.'))
     return out
 
 

@@ -43,6 +43,9 @@ RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded
 
 H_MID, H_LO, H_HI, MARGIN = 0.013, 0.008, 0.060, 60   # m, m, m, px (the lag method's planes and window)
 PAIR_MS, BIAS_MAX_MM, OUTLIER_MM = 5.0, 30.0, 60.0
+AIR_M = 0.045           # a row is in the air when the two cameras' mask-centroid rays cross this far above the board plane (a tilted box can touch the table from
+                        # 45 mm; the free-frame rule of the archived gravity_check test); such rows get the 3D shift of two_view_centroids, the others the
+                        # horizontal height-preserving one. No hand label is involved.
 
 
 def settings():
@@ -107,6 +110,87 @@ def move_height_preserving(dep, mask, d, K, W, nrm, region_px):
     vals = dep[sy, sx].astype(np.float64)
     out = dep.copy()
     out[ys, xs] = np.where(vals > 0, np.round(vals * ratio), 0).astype(dep.dtype)
+    return out
+
+
+def move_3d(dep, mask, d, dz_raw, region_px):
+    """The depth pixels within region_px of the mask and of its copy shifted back by d, moved by the whole-pixel shift d, each value moved by
+    dz_raw (raw units) along the camera axis: the box's 3D displacement over the lag, vertical part included (rows in the air)."""
+    import cv2
+    dx, dy = int(round(d[0])), int(round(d[1]))
+    region = cv2.dilate((mask | shifted(mask, -dx, -dy)).astype(np.uint8), np.ones((2 * region_px + 1,) * 2, np.uint8)).astype(bool)
+    ys, xs = np.nonzero(region)
+    sy, sx = ys - dy, xs - dx
+    ok = (sy >= 0) & (sy < dep.shape[0]) & (sx >= 0) & (sx < dep.shape[1])
+    ys, xs, sy, sx = ys[ok], xs[ok], sy[ok], sx[ok]
+    vals = dep[sy, sx].astype(np.float64)
+    out = dep.copy()
+    out[ys, xs] = np.where(vals > 0, np.clip(np.round(vals + dz_raw), 1, np.iinfo(dep.dtype).max), 0).astype(dep.dtype)
+    return out
+
+
+def two_view_centroids(L, board):
+    """Per camera and row, without depth and without a pose: the crossing of the two cameras' mask-centroid rays (the other camera's ray
+    interpolated in time between its bracketing rows, at most 50 ms apart), at the row's capture time plus the row time of the centroid's
+    image row (friction.row_time_ms_per_row); its height above the board plane; its velocity (central differences within 0.1 s, else one-sided
+    within 0.07 s). Returns {camera: dict(X [n,3] m, miss [n] m, h [n] m, t [n] s, vel [n,3] m/s)}; None without both cameras' masks."""
+    F = CFG['friction']
+    n, geo = L['n'], {}
+    for v in VIEWS:
+        K, W = np.array(L['meta']['cameras'][v]['K'], float), np.array(L['meta']['cameras'][v]['W'], float)
+        px, t = np.full((n, 2), np.nan), np.full(n, np.nan)
+        for k in range(n):
+            if L['masks'][v][k].any():
+                ys, xs = np.nonzero(L['masks'][v][k])
+                px[k] = xs.mean(), ys.mean()
+                t[k] = L['times'][v][k] + F['row_time_ms_per_row'] * 1e-3 * (px[k, 1] - F['row_time_reference_row'])
+        dirs = np.full((n, 3), np.nan)
+        fin = np.isfinite(px).all(1)
+        if fin.any():
+            d = (W[:3, :3] @ (np.linalg.inv(K) @ np.c_[px[fin], np.ones(fin.sum())].T)).T
+            dirs[fin] = d / np.linalg.norm(d, axis=1, keepdims=True)
+        geo[v] = dict(c=W[:3, 3], t=t, dirs=dirs)
+    if not all(np.isfinite(geo[v]['t']).sum() >= 2 for v in VIEWS):
+        return None
+    out = {}
+    for v in VIEWS:
+        w = 'right' if v == 'left' else 'left'
+        A, B = geo[v], geo[w]
+        okB = np.isfinite(B['t']) & np.isfinite(B['dirs']).all(1)
+        tB, dB = B['t'][okB], B['dirs'][okB]
+        order = np.argsort(tB)
+        tB, dB = tB[order], dB[order]
+        X, miss = np.full((n, 3), np.nan), np.full(n, np.nan)
+        for k in range(n):
+            if not np.isfinite(A['t'][k]):
+                continue
+            j = np.searchsorted(tB, A['t'][k])
+            if j == 0 or j >= len(tB) or tB[j] - tB[j - 1] > 0.05:
+                continue
+            wgt = (A['t'][k] - tB[j - 1]) / (tB[j] - tB[j - 1])
+            d2 = (1 - wgt) * dB[j - 1] + wgt * dB[j]
+            d2 /= np.linalg.norm(d2)
+            d1 = A['dirs'][k]
+            wv = A['c'] - B['c']
+            a, b, cc = d1 @ d1, d1 @ d2, d2 @ d2
+            dd, e = d1 @ wv, d2 @ wv
+            den = a * cc - b * b
+            if abs(den) < 1e-12:
+                continue
+            s1, s2 = (b * e - cc * dd) / den, (a * e - b * dd) / den
+            p1, p2 = A['c'] + s1 * d1, B['c'] + s2 * d2
+            X[k], miss[k] = 0.5 * (p1 + p2), float(np.linalg.norm(p1 - p2))
+        vel = np.full((n, 3), np.nan)
+        for k in range(n):
+            a_, b_ = k - 1, k + 1
+            if a_ >= 0 and b_ < n and np.isfinite(X[[a_, b_]]).all() and A['t'][b_] - A['t'][a_] < 0.1:
+                vel[k] = (X[b_] - X[a_]) / (A['t'][b_] - A['t'][a_])
+            else:
+                for p_, q_ in ((k, k + 1), (k - 1, k)):
+                    if 0 <= p_ and q_ < n and np.isfinite(X[[p_, q_]]).all() and 0 < A['t'][q_] - A['t'][p_] < 0.07:
+                        vel[k] = (X[q_] - X[p_]) / (A['t'][q_] - A['t'][p_])
+                        break
+        out[v] = dict(X=X, miss=miss, h=X @ np.asarray(board['normal'], float) - float(board['d']), t=A['t'], vel=vel)
     return out
 
 
@@ -342,11 +426,17 @@ def correct_clip(rec, cache=None):
     """correct stage, one clip: prepare/depth_lag.npz (see the module docstring); returns its correction record. A clip whose values entry is
     the opt-out `recorded` keeps its recorded depth (no row changed, said so in the record)."""
     import zlib
+    from clips import run_dir
+    from series import board_plane
     o = path(rec['folder'])
     L = load(o)
     cfg = settings()
     phases_, region, vmin = set(cfg.get('phases', ['flight', 'slide'])), int(cfg.get('region_px', 15)), float(cfg.get('min_speed_m_s', 0.15))
     out, note = dict(L['dz']), {}
+    try:   # the rows in the air (two_view_centroids): the box's 3D position and velocity without depth, the board plane as the height reference
+        TV = two_view_centroids(L, board_plane(run_dir(L['meta']['source'])))
+    except Exception as e:   # no calibration board in the recording's metadata: every row keeps the horizontal correction
+        TV, note['two_view'] = None, f'{type(e).__name__}: {e}'
     for v in VIEWS:
         val, src = values_for(rec, v)
         changed = np.zeros(L['n'], bool)
@@ -376,9 +466,21 @@ def correct_clip(rec, cache=None):
         speed = np.linalg.norm(S['vel_fill'], axis=1)
         unit = S['vel_fill'] / np.where(speed > 0, speed, np.nan)[:, None]
         sh = S['vel_fill'] * val['lag_ms'] / 1000 - np.where((speed > vmin)[:, None], unit * val['const_mm'] / 1000, 0)
-        moved, px = [], []
+        moved, px, air = [], [], []
         for k in todo:
-            if valid[k] and np.isfinite(sh[k]).all() and np.isfinite(S['Xm'][k]).all():
+            if not valid[k]:
+                continue
+            T_ = TV[v] if TV is not None else None
+            if T_ is not None and np.isfinite(T_['X'][k]).all() and np.isfinite(T_['vel'][k]).all() and T_['h'][k] >= AIR_M:
+                v3 = T_['vel'][k]   # in the air: the box's 3D displacement over the lag from the two-camera track, vertical part included
+                sp = float(np.linalg.norm(v3))
+                sh3 = v3 * val['lag_ms'] / 1000 - (v3 / sp * val['const_mm'] / 1000 if sp > vmin else 0.0)
+                d = project(S['K'], S['W'], T_['X'][k] + sh3) - project(S['K'], S['W'], T_['X'][k])
+                raw[k] = move_3d(raw[k], L['masks'][v][k], d, float((S['W'][:3, :3].T @ sh3)[2] / float(L['dz']['scale_m_per_unit'])), region)
+                moved.append(k)
+                air.append(k)
+                px.append(float(np.hypot(*d)))
+            elif np.isfinite(sh[k]).all() and np.isfinite(S['Xm'][k]).all():
                 d = project(S['K'], S['W'], S['Xm'][k] + sh[k]) - project(S['K'], S['W'], S['Xm'][k])
                 raw[k] = move_height_preserving(raw[k], L['masks'][v][k], d, S['K'], S['W'], S['nrm'], region)
                 moved.append(k)
@@ -393,10 +495,12 @@ def correct_clip(rec, cache=None):
         note[v] = dict(values=val, values_from=src, phases=sorted(phases_), rows_in_phases=len(todo), rows_moved=len(moved), rows_changed=int(changed.sum()),
                        rows_without_depth_after_frame_shift=len(lost), rows_without_depth_clip_indices=lost,
                        shift_px_median=round(float(np.median(px)), 2) if px else 0.0,
-                       method='height-preserving image shift' + (f' after the depth frame {val["frame_shift"]} capture(s) later' if val['frame_shift'] else ''),
+                       rows_in_air=len(air), rows_in_air_clip_indices=air,
+                       method='height-preserving image shift on the table, 3D shift from the two-camera track in the air (two_view_centroids, '
+                              f'crossing at least {AIR_M * 1000:g} mm above the board plane)' + (f', after the depth frame {val["frame_shift"]} capture(s) later' if val['frame_shift'] else ''),
                        before=dict(before, table_share_fast_slide_median=share(rows_before), fast_slide_rows=len(fast(rows_before))),
                        after=dict(after, table_share_fast_slide_median=share(rows_after), fast_slide_rows=len(fast(rows_after))))
-    out['lag_correction'] = np.array(json.dumps(dict(note, config=dict(method='height_preserving', phases=sorted(phases_), region_px=region, min_speed_m_s=vmin),
+    out['lag_correction'] = np.array(json.dumps(dict(note, config=dict(method='height_preserving on the table, 3d in the air', air_m=AIR_M, phases=sorted(phases_), region_px=region, min_speed_m_s=vmin),
                                                      written_by='scripts/depth_lag.py correct',
                                                      recorded_depth=rel(clip_file(o, 'depth')), recorded_depth_crc32=zlib.crc32(clip_file(o, 'depth').read_bytes()))))
     f = clip_file(o, 'depth_lag')
