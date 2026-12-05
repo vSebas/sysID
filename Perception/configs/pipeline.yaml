@@ -83,11 +83,14 @@ depth_lag:                          # the depth-colour gap (scripts/depth_lag.py
     collection231/run5: {left: {frame_shift: 0, lag_ms: 6.15, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 11.84, const_mm: 0.0}}
     collection229/run10: {left: {frame_shift: 0, lag_ms: 10.26, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 16.09, const_mm: 0.0}}
     collection229/run11: {left: {frame_shift: 0, lag_ms: 8.48, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 12.31, const_mm: 0.0}}
-    collection229/run12: {left: {frame_shift: 0, lag_ms: 14.75, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 29.01, const_mm: 0.0}}
+    collection229/run12: {left: {frame_shift: 0, lag_ms: 14.75, const_mm: 0.0}, right: {frame_shift: 1, lag_ms: -5.74, const_mm: 0.0}}
     collection229/run13: {left: {frame_shift: 0, lag_ms: 10.65, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 15.7, const_mm: 0.0}}
     collection229/run14: {left: {frame_shift: 0, lag_ms: 9.23, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 12.56, const_mm: 0.0}}
                                     # the stored collection229 corrected depth and poses were made with per-throw leave-one-out values (the record in each clip's
-                                    # prepare/depth_lag.npz), not with these run medians; rerunning `correct` there would change them
+                                    # prepare/depth_lag.npz), not with these run medians; rerunning `correct` there would change them.
+                                    # run12 right (depth setting A): the recorded lag, 28.8 ms, is above half the capture interval (16.8 ms), so `lag` pairs the next
+                                    # depth frame and measures the residual, -5.74 ms (the stored clips: -5.1 to -6.4 per throw); 29.01 ms with frame_shift 0 (2026-12-03)
+                                    # was the archived test's frame-0 median pasted by hand, which moved the flight rows about 40 px past the box (fixed 2026-12-05)
 
 propose:                           # overview --propose: the throws of a hand-throw recording as a proposed selection (scripts/propose.py); chosen on two recordings
                                     # (collection226/run1, collection223/run6) and checked on the 50 hand-selected throws of 16 recordings

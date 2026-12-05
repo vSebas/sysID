@@ -37,7 +37,7 @@ mask outline green, the registered object in magenta. A gap that is corrected sh
 import json
 from pathlib import Path
 import numpy as np
-from common import CFG, VIEWS, check, clip_file, path, rel, write_image, write_json
+from common import CFG, VIEWS, check, clip_file, motion_of, path, rel, write_image, write_json
 
 RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded depth is kept
 
@@ -564,7 +564,7 @@ def check_images(o):
     im, dz0 = dict(np.load(clip_file(o, 'images'))), np.load(clip_file(o, 'depth'))
     dz1 = np.load(clip_file(o, 'depth_lag')) if clip_file(o, 'depth_lag').exists() else None
     n, scale, font = len(im['rows']), float(dz0['scale_m_per_unit']), cv2.FONT_HERSHEY_SIMPLEX
-    ph = phases(meta, im['step_start_s'], n)
+    ph = phases(meta, im['step_start_s'], n, motion_of(o))
     ext = np.array(meta.get('dimensions_m') or CFG['assets']['mesh_extents_m']) / 2
     lo, hi = DEPTH_CHECK_MM
     height_colour = lambda h_mm: cv2.applyColorMap(np.uint8(np.clip((h_mm - lo) / (hi - lo), 0, 1) * 255), cv2.COLORMAP_TURBO)
