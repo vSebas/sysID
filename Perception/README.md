@@ -13,9 +13,9 @@ own, and the pose's own position is used. Two corrections are always on:
 - **the depth-colour gap** (`depth_lag`): the depth image shows the box where it was a few milliseconds earlier than the colour image. The gap
   is measured per recording and camera on the recording's own throws (`pipeline.py lag`) and the depth around the box is moved back onto the
   colour mask before the pose stage (`pipeline.py correct`). Without it the right camera's position sits 10-24 mm behind the moving box and
-  the friction comes out 0.03-0.07 too high. On the table the shift is horizontal and height-preserving; on rows in the air (the two cameras'
-  mask-centroid rays cross at least 45 mm above the board plane, no hand label involved) it is the box's 3D displacement from the two-camera
-  track, vertical part included (2026-12-04; stored flight-row poses made before that date predate it, `correct` + `poses` refresh them).
+  the friction comes out 0.03-0.07 too high. The shift is the box's 3D displacement from the two-camera track, vertical part included, on
+  every row where the two cameras' mask-centroid rays cross (one form, no height threshold, 2026-12-06); a row without a crossing gets the
+  horizontal height-preserving shift. Stored poses made before that date predate it, `correct` + `poses` refresh them.
 - **the row time** (`friction.row_time_ms_per_row`): the colour sensor reads its rows one after another, 0.0685 ms per row (measured with a
   100 Hz flash, both cameras), so a box in the lower part of the image is seen later than the frame's time stamp says. Each pose's time is
   shifted by the row the box is on.

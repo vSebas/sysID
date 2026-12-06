@@ -18,16 +18,18 @@ belongs to another capture (> 5 ms), whose mask touches the border or that repea
 camera: the median lag and the two-part fit along = a + b x speed (time part -b ms, constant part a mm), on the recorded depth and, for a camera
 whose median lag exceeds half its capture interval, also on the depth frame one capture later (the frame counter).
 
-Correction, one method for both cameras, on the rows of depth_lag.phases that have a mask: optionally the camera's depth frame frame_shift
+Correction, one form for both cameras and every row of depth_lag.phases that has a mask: optionally the camera's depth frame frame_shift
 captures later (the frame counter; a frame never saved or past the end leaves the row without depth, flagged in <view>_depth_valid), then the
-pixels within region_px of the box mask and of its shifted copy are moved by the box's image displacement over the lag (lag_ms x the velocity,
-minus const_mm along the motion when faster than min_speed_m_s), each moved depth value scaled so that its point keeps its height above the
-clip's own table plane: z_new = z_old (n . R K^-1 p_src) / (n . R K^-1 p_dst) (a shift at fixed depth values would move the points sideways to
-the optical axis and lower them on a camera looking steeply down). Rest and pre-release rows keep their recorded depth unless listed in
-depth_lag.phases. depth_lag.npz has the keys of depth.npz
+pixels within region_px of the box mask and of its shifted copy are moved by the box's 3D displacement over the lag from the two-camera track
+(two_view_centroids: lag_ms x the velocity of the two cameras' mask-centroid crossing, minus const_mm along it when faster than min_speed_m_s),
+vertical part included, each moved depth value moved by the displacement's part along the camera axis (move_3d). A row without a crossing
+velocity (the other camera's mask missing or more than 50 ms away, or a velocity above V_MAX_M_S) gets the same shift from the mask centroid's
+velocity on the plane 13 mm above the clip's own table plane, table-parallel, each moved depth value scaled so that its point keeps its height:
+z_new = z_old (n . R K^-1 p_src) / (n . R K^-1 p_dst) (move_height_preserving). Rest and pre-release rows keep their recorded depth unless listed
+in depth_lag.phases. depth_lag.npz has the keys of depth.npz
 (depth_rows and depth_valid of the corrected depth) plus <view>_lag_changed (rows whose depth differs from depth.npz) and lag_correction (JSON
-per camera: values and where they came from, rows moved, rows left without depth, and the lag method's measurements before and after: median
-lag, misalignment along the motion and share of the mask at table depth on fast slide rows).
+per camera: values and where they came from, rows moved (3D form / table-parallel form), rows left without depth, and the lag method's
+measurements before and after: median lag, misalignment along the motion and share of the mask at table depth on fast slide rows).
 
 Check images (check_images, written by correct and refreshed by poses), per camera: prepare/stage_check_<view>.jpg, one row per frame with the
 full frames at half size: colour with the mask outline (green) | recorded depth | corrected depth (dark = near; black = no depth) | colour with
@@ -43,9 +45,8 @@ RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded
 
 H_MID, H_LO, H_HI, MARGIN = 0.013, 0.008, 0.060, 60   # m, m, m, px (the lag method's planes and window)
 PAIR_MS, BIAS_MAX_MM, OUTLIER_MM = 5.0, 30.0, 60.0
-AIR_M = 0.045           # a row is in the air when the two cameras' mask-centroid rays cross this far above the board plane (a tilted box can touch the table from
-                        # 45 mm; the free-frame rule of the archived gravity_check test); such rows get the 3D shift of two_view_centroids, the others the
-                        # horizontal height-preserving one. No hand label is involved.
+V_MAX_M_S = 4.0         # a two-camera crossing velocity above this is not a throw (hand throws reach 3 m/s; faster values come from two captures a few
+                        # milliseconds apart or a bad crossing) and counts as no crossing velocity: the row takes the table-parallel shift
 
 
 def settings():
@@ -115,7 +116,7 @@ def move_height_preserving(dep, mask, d, K, W, nrm, region_px):
 
 def move_3d(dep, mask, d, dz_raw, region_px):
     """The depth pixels within region_px of the mask and of its copy shifted back by d, moved by the whole-pixel shift d, each value moved by
-    dz_raw (raw units) along the camera axis: the box's 3D displacement over the lag, vertical part included (rows in the air)."""
+    dz_raw (raw units) along the camera axis: the box's 3D displacement over the lag, vertical part included."""
     import cv2
     dx, dy = int(round(d[0])), int(round(d[1]))
     region = cv2.dilate((mask | shifted(mask, -dx, -dy)).astype(np.uint8), np.ones((2 * region_px + 1,) * 2, np.uint8)).astype(bool)
@@ -129,11 +130,11 @@ def move_3d(dep, mask, d, dz_raw, region_px):
     return out
 
 
-def two_view_centroids(L, board):
+def two_view_centroids(L):
     """Per camera and row, without depth and without a pose: the crossing of the two cameras' mask-centroid rays (the other camera's ray
     interpolated in time between its bracketing rows, at most 50 ms apart), at the row's capture time plus the row time of the centroid's
-    image row (friction.row_time_ms_per_row); its height above the board plane; its velocity (central differences within 0.1 s, else one-sided
-    within 0.07 s). Returns {camera: dict(X [n,3] m, miss [n] m, h [n] m, t [n] s, vel [n,3] m/s)}; None without both cameras' masks."""
+    image row (friction.row_time_ms_per_row); its velocity (central differences within 0.1 s, else one-sided within 0.07 s).
+    Returns {camera: dict(X [n,3] m, miss [n] m, t [n] s, vel [n,3] m/s)}; None without both cameras' masks."""
     F = CFG['friction']
     n, geo = L['n'], {}
     for v in VIEWS:
@@ -190,7 +191,7 @@ def two_view_centroids(L, board):
                     if 0 <= p_ and q_ < n and np.isfinite(X[[p_, q_]]).all() and 0 < A['t'][q_] - A['t'][p_] < 0.07:
                         vel[k] = (X[q_] - X[p_]) / (A['t'][q_] - A['t'][p_])
                         break
-        out[v] = dict(X=X, miss=miss, h=X @ np.asarray(board['normal'], float) - float(board['d']), t=A['t'], vel=vel)
+        out[v] = dict(X=X, miss=miss, t=A['t'], vel=vel)
     return out
 
 
@@ -426,17 +427,12 @@ def correct_clip(rec, cache=None):
     """correct stage, one clip: prepare/depth_lag.npz (see the module docstring); returns its correction record. A clip whose values entry is
     the opt-out `recorded` keeps its recorded depth (no row changed, said so in the record)."""
     import zlib
-    from clips import run_dir
-    from series import board_plane
     o = path(rec['folder'])
     L = load(o)
     cfg = settings()
     phases_, region, vmin = set(cfg.get('phases', ['flight', 'slide'])), int(cfg.get('region_px', 15)), float(cfg.get('min_speed_m_s', 0.15))
     out, note = dict(L['dz']), {}
-    try:   # the rows in the air (two_view_centroids): the box's 3D position and velocity without depth, the board plane as the height reference
-        TV = two_view_centroids(L, board_plane(run_dir(L['meta']['source'])))
-    except Exception as e:   # no calibration board in the recording's metadata: every row keeps the horizontal correction
-        TV, note['two_view'] = None, f'{type(e).__name__}: {e}'
+    TV = two_view_centroids(L)   # the box's 3D position and velocity without depth, from the two cameras' masks
     for v in VIEWS:
         val, src = values_for(rec, v)
         changed = np.zeros(L['n'], bool)
@@ -466,21 +462,21 @@ def correct_clip(rec, cache=None):
         speed = np.linalg.norm(S['vel_fill'], axis=1)
         unit = S['vel_fill'] / np.where(speed > 0, speed, np.nan)[:, None]
         sh = S['vel_fill'] * val['lag_ms'] / 1000 - np.where((speed > vmin)[:, None], unit * val['const_mm'] / 1000, 0)
-        moved, px, air = [], [], []
+        moved, px, three_d = [], [], []
         for k in todo:
             if not valid[k]:
                 continue
             T_ = TV[v] if TV is not None else None
-            if T_ is not None and np.isfinite(T_['X'][k]).all() and np.isfinite(T_['vel'][k]).all() and T_['h'][k] >= AIR_M:
-                v3 = T_['vel'][k]   # in the air: the box's 3D displacement over the lag from the two-camera track, vertical part included
+            v3 = T_['vel'][k] if T_ is not None and np.isfinite(T_['X'][k]).all() and np.isfinite(T_['vel'][k]).all() else None
+            if v3 is not None and np.linalg.norm(v3) <= V_MAX_M_S:   # the box's 3D displacement over the lag from the two-camera track, vertical part included
                 sp = float(np.linalg.norm(v3))
                 sh3 = v3 * val['lag_ms'] / 1000 - (v3 / sp * val['const_mm'] / 1000 if sp > vmin else 0.0)
                 d = project(S['K'], S['W'], T_['X'][k] + sh3) - project(S['K'], S['W'], T_['X'][k])
                 raw[k] = move_3d(raw[k], L['masks'][v][k], d, float((S['W'][:3, :3].T @ sh3)[2] / float(L['dz']['scale_m_per_unit'])), region)
                 moved.append(k)
-                air.append(k)
+                three_d.append(k)
                 px.append(float(np.hypot(*d)))
-            elif np.isfinite(sh[k]).all() and np.isfinite(S['Xm'][k]).all():
+            elif np.isfinite(sh[k]).all() and np.isfinite(S['Xm'][k]).all():   # no crossing velocity at this row: the table-parallel shift
                 d = project(S['K'], S['W'], S['Xm'][k] + sh[k]) - project(S['K'], S['W'], S['Xm'][k])
                 raw[k] = move_height_preserving(raw[k], L['masks'][v][k], d, S['K'], S['W'], S['nrm'], region)
                 moved.append(k)
@@ -495,12 +491,12 @@ def correct_clip(rec, cache=None):
         note[v] = dict(values=val, values_from=src, phases=sorted(phases_), rows_in_phases=len(todo), rows_moved=len(moved), rows_changed=int(changed.sum()),
                        rows_without_depth_after_frame_shift=len(lost), rows_without_depth_clip_indices=lost,
                        shift_px_median=round(float(np.median(px)), 2) if px else 0.0,
-                       rows_in_air=len(air), rows_in_air_clip_indices=air,
-                       method='height-preserving image shift on the table, 3D shift from the two-camera track in the air (two_view_centroids, '
-                              f'crossing at least {AIR_M * 1000:g} mm above the board plane)' + (f', after the depth frame {val["frame_shift"]} capture(s) later' if val['frame_shift'] else ''),
+                       rows_3d=len(three_d), rows_3d_clip_indices=three_d, rows_horizontal=len(moved) - len(three_d),
+                       method='3D shift from the two-camera track (two_view_centroids) on every row with a crossing velocity, height-preserving image shift where '
+                              'there is none' + (f', after the depth frame {val["frame_shift"]} capture(s) later' if val['frame_shift'] else ''),
                        before=dict(before, table_share_fast_slide_median=share(rows_before), fast_slide_rows=len(fast(rows_before))),
                        after=dict(after, table_share_fast_slide_median=share(rows_after), fast_slide_rows=len(fast(rows_after))))
-    out['lag_correction'] = np.array(json.dumps(dict(note, config=dict(method='height_preserving on the table, 3d in the air', air_m=AIR_M, phases=sorted(phases_), region_px=region, min_speed_m_s=vmin),
+    out['lag_correction'] = np.array(json.dumps(dict(note, config=dict(method='3d where the two-camera crossing has a velocity, height_preserving otherwise', phases=sorted(phases_), region_px=region, min_speed_m_s=vmin),
                                                      written_by='scripts/depth_lag.py correct',
                                                      recorded_depth=rel(clip_file(o, 'depth')), recorded_depth_crc32=zlib.crc32(clip_file(o, 'depth').read_bytes()))))
     f = clip_file(o, 'depth_lag')
