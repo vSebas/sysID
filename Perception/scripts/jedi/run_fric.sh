@@ -10,7 +10,7 @@ for k in 0 1 2 3; do
  ( for obj in box can; do
      if [ $obj = can ]; then mesh=$CAN; clips=$(awk "NR%4==$k" $D/main/fric_all.txt | grep c232r18); else mesh=$BOX; clips=$(awk "NR%4==$k" $D/main/fric_all.txt | grep -v c232r18); fi
      [ -z "$clips" ] && continue
-     CUDA_VISIBLE_DEVICES=$((k%2)) nice -n 10 $D/fp_env/bin/python -u scripts/poses_jedi.py run --mesh $mesh --threads 4 --seed 0 $clips > $D/main/fric_${k}_$obj.log 2>&1
+     CUDA_VISIBLE_DEVICES=$((k%2)) nice -n 10 $D/fp_env/bin/python -u scripts/poses.py run --mesh $mesh --threads 4 --seed 0 $clips > $D/main/fric_${k}_$obj.log 2>&1
      echo "worker$k $obj rc=$? $(date +%T)" >> $D/main/fric_progress.log
    done ) &
 done

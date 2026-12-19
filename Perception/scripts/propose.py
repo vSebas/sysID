@@ -476,7 +476,7 @@ def propose(src, out):
     from clips import Sam2
     from common import gpu_lock
     src, out = str(src), Path(out)
-    source = src.split('data/', 1)[-1].strip('/') if 'data/' in src else src
+    source = src.rsplit('data/', 1)[-1].strip('/') if 'data/' in src else src
     name = source.replace('/', '_')
     f = out / f'{name}_proposed.json'
     for x in (f, out / f'{name}_proposed'):   # the JSON and its check images: neither is ever overwritten

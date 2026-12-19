@@ -450,6 +450,23 @@ def in_simple(cmd, timeout):
     seconds. Starts the container if needed and stops it again if it started it."""
     from common import CFG as C_
     name, ws = C_['containers']['simple'], C_['containers']['workspace']
+    from common import machine_command
+    host = machine_command('simple_command')
+    if host:   # a machine without docker (configs/machines.yaml): one container process per command (udocker), killed with its process group
+        import signal
+        pre = ''
+        if os.environ.get('PERCEPTION_CONFIG'):
+            c = Path(os.environ['PERCEPTION_CONFIG']).resolve()
+            pre = f'export PERCEPTION_CONFIG={ws}/{c.relative_to(ROOT)}; ' if c.is_relative_to(ROOT) else f'export PERCEPTION_CONFIG={c}; '
+        p = subprocess.Popen([*host, f'cd {ws} && {pre}{cmd}'], start_new_session=True)
+        try:
+            return p.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as e:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            return 137
     running = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', name], capture_output=True, text=True).stdout.strip() == 'true'
     if not running:
         subprocess.run(['docker', 'start', name], check=True, capture_output=True)

@@ -31,3 +31,7 @@ Perception/external/
 Perception/checkpoints/
 Perception/data/
 Perception/results/
+
+# Links made on a machine whose recordings and environment live elsewhere (scripts/jedi/build_pipe_env.sh)
+Perception/data
+Perception/.venv

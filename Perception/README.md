@@ -38,13 +38,14 @@ the recordings (capture-settings file). Stored poses are never changed: the anal
 | `scripts/clips.py` | Recordings: overview (timing summary, review video, contact sheet, seed frames), clip index of a selection, clip preparation (rows, images, depth, SAM2 masks). |
 | `scripts/propose.py` | Proposed selection of a hand-throw recording (`overview --propose`): rests of the box, SAM2 tracking back, window, seed, prompts, labels, exceptions. |
 | `scripts/depth_lag.py` | The depth-colour gap: measurement (`lag`), correction (`correct`) and its two check images. |
-| `scripts/poses.py`, `scripts/pose_backends.py` | FoundationPose register on every row and camera (container `sia-foundationpose`), with resume. |
+| `scripts/poses.py`, `scripts/pose_backends.py` | FoundationPose register on every row and camera (container `sia-foundationpose`, or the machine's own environment), with resume. |
 | `scripts/series.py` | Pose analysis: phases, plausibility, D2 symmetry resolution, local velocity fits, depth vs board plane, depth correction; the tray floor planes of tray clips. |
 | `scripts/friction.py` | Friction stage: observation files, throw classification, fit configs, fits (container `sia-simple`), the predictions (stop prediction, mid-slide test); tray clips: tray pose, slip onsets, free slides, moving-plane fit inputs. |
 | `scripts/video_sysid.py`, `scripts/support/moving_plane.py` | SIMPLE fit engine (static table, or the moving plane of the robot-held tray; box or upright cylinder), EKI/CEM from `../SysID/scripts`. |
 | `scripts/reports.py` | Pose-quality, friction and tray reports (HTML + JSON); the analysis time series, the per-throw prediction figures, the tray check image and series plot. |
 | `scripts/common.py` | Shared settings, paths, the clip folder layout (`CLIP_FILES`, `clip_file`, the tray clips' files `TRAY_KEYS`), the motion of a clip (`motion_of`), the object of a clip set (`object_of`), statistics, rotations. |
 | `configs/pipeline.yaml` | All settings: the clip sets, the measured gap values, the fit plan, the tray settings, the check thresholds. |
+| `configs/machines.yaml` | Per-machine settings laid over the config: how the FoundationPose and SIMPLE stages are started where there is no docker (Jedi). |
 | `assets/libero_butter_s0.01/` | LIBERO butter visual mesh in metres (the box); `assets/libero_tomato_sauce_s0.01/` the tomato-sauce can at the same scale (`asset.json` gives its radius and height). |
 | `patches/foundationpose-memory.patch` | `max_batch` chunking applied to `external/FoundationPose` (GPU memory only). |
 | `results/inputs/` | One `<set>.json` selection per clip set (clip windows, SAM2 prompts, review labels), `capture_settings.json` (exposure and gain of every recording) and `depth_correction_week7.json` (the depth shifts of the tray clips' recordings, `analysis.depth_correction_from`). |
@@ -108,6 +109,33 @@ results land (`--out` folders; without `--out` the stored folders of `paths` are
 `friction --steps plan,fit,predict` is the default; `--steps fit --fits first_pass_eki` repeats one fit, `--steps predict` only the predictions
 (it needs the EKI fits). A friction run fits the entries of the plan that are present in its `--sets`; with several recordings in one set
 (as collection231) list each run in `second_pass` to fit them one by one.
+
+## Machines: Pacman and Jedi
+
+The commands above are the same on both machines. What differs is in `configs/machines.yaml`, which `scripts/common.py` lays over the config
+(also over a config named by `PERCEPTION_CONFIG`): the entry whose name starts the host name applies, or the one named by the environment
+variable `PERCEPTION_MACHINE`.
+
+- **Pacman** has no entry: FoundationPose and SIMPLE run in their docker containers (`containers` in `configs/pipeline.yaml`).
+- **Jedi** (no docker rights): `poses` runs FoundationPose on the host in the environment `/data/franka/sebasmp/fp_env`
+  (`containers.pose_command`), and the fits and predictions run SIMPLE in the udocker image `simple` with the repository mounted at
+  `/workspace` (`containers.simple_command`). Same GPU lock and time limits; the graphics card is `CUDA_VISIBLE_DEVICES` of the calling shell
+  (default 0).
+
+Setting up Jedi, once (everything stays in `/data/franka/sebasmp`; the repository must be on `/data`, the results are written inside it):
+
+```sh
+bash Perception/scripts/jedi/build_fp_env.sh     # FoundationPose environment (already built; its code and weights are in main/Perception)
+bash Perception/scripts/jedi/build_pipe_env.sh   # host environment with SAM2, linked as Perception/.venv; links data/ to /data/franka/experiments
+# copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt and results/inputs/ (selections, capture settings; results/ is not in git)
+```
+
+Checked on 2026-12-18 with collection232 run 16 from the raw recording (propose, prepare, lag, correct, poses, analyse, friction with the two
+EKI fits, predictions, reports): 27 minutes in all, poses 0.6 s per frame; friction 0.353 left / 0.348 right, stop prediction 2.6 % / 2.5 %
+(Pacman's stored 0.356 / 0.350 and 2.3 % were analysed together with run 18). The SAM2 masks are not bit-identical between the machines (other
+graphics card and PyTorch build): the measured gap was 8.86 ms + 4.77 mm / 13.02 ms on Jedi against 8.94 ms + 4.92 mm / 12.73 ms on Pacman.
+The scripts `run_fp.sh`, `run_fric.sh`, `run_all3d.sh`, `run_jedi_in.sh` and `run_sweep.sh` in `scripts/jedi/` are the launchers of earlier
+tests and still point to the old copy in `/data/franka/sebasmp/main`.
 
 ## The stages
 

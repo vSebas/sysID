@@ -77,6 +77,39 @@ def load_config(path=None):
 CFG = load_config(os.environ.get('PERCEPTION_CONFIG'))
 
 
+def _machine():
+    """The machine entry of configs/machines.yaml that applies here: the one named by PERCEPTION_MACHINE, else the one whose name starts this
+    host's name (case ignored); None when there is none (the settings of configs/pipeline.yaml then hold as they are: docker containers)."""
+    import socket
+    f = ROOT / 'configs/machines.yaml'
+    M = (load_config(f) or {}) if f.exists() else {}
+    want, host = os.environ.get('PERCEPTION_MACHINE'), socket.gethostname().lower()
+    if want and want not in M:
+        raise SystemExit(f'PERCEPTION_MACHINE={want}: no such machine in {f} (machines: {", ".join(M) or "none"})')
+    name = want or next((m for m in M if host.startswith(m.lower())), None)
+    return name, (M[name] if name else {})
+
+
+def _overlay(base, over):
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _overlay(base[k], v)
+        else:
+            base[k] = v
+
+
+MACHINE, _settings = _machine()   # per-machine settings laid over the config (paths, how the FoundationPose and SIMPLE stages are started)
+_overlay(CFG, _settings)
+
+
+def machine_command(key):
+    """containers.<key> of this machine as an argument list ({repo} = the repository folder, {perception} = Perception/); None when the machine
+    has none (the stage then runs in its docker container)."""
+    import shlex
+    c = CFG['containers'].get(key)
+    return shlex.split(c.format(repo=ROOT.parent, perception=ROOT)) if c else None
+
+
 def object_of(set_name=None):
     """The object a clip set films (config clip_sets.<set>.object over the assets defaults): name, mesh (FoundationPose), mesh_extents_m (the
     mesh's bounding box in its own frame, for heights and check images), dimensions_m (the real object in the mesh frame, for the fit) and shape

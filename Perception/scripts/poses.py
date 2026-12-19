@@ -8,7 +8,8 @@ Also the tray floor plane of one depth image (tray_plane), used by the analysis 
 
 Container side (inside sia-foundationpose, from its working folder /perception = Perception/):
   python -u scripts/poses.py run --mesh assets/libero_butter_s0.01/libero_butter_visual.obj CLIP_DIR [CLIP_DIR ...]
-Host side: estimate() runs that command under the GPU lock with an in-container kill timeout (scripts/pipeline.py poses).
+Host side: estimate() runs that command under the GPU lock with an in-container kill timeout (scripts/pipeline.py poses). On a machine
+without docker (configs/machines.yaml, containers.pose_command) the same command runs on the host in that machine's FoundationPose environment.
 """
 import hashlib, json, os, subprocess, sys, time
 from pathlib import Path
@@ -236,7 +237,7 @@ def register_view(model, clip, view, mesh_path, mesh_sha1, asset, model_load_s):
 
 def run(mesh, clips, threads=4, seed=0):
     """Container side: load FoundationPose once, then register every row of each camera of poses.views of each clip folder."""
-    os.environ['CUDA_VISIBLE_DEVICES'] = '0'
+    os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')   # one graphics card; a machine with several chooses it in the calling shell
     import torch
     from pose_backends import FoundationPoseRGBD
     mesh_path = Path(mesh) if Path(mesh).is_absolute() else ROOT / mesh
@@ -358,11 +359,20 @@ def estimate(clip_dirs, mesh=None):
     cfg = os.environ.get('PERCEPTION_CONFIG')   # the container reads the same config (depth_lag.enabled, poses.views): a path under Perception/
     if cfg and rel(path(cfg)).startswith('..'):
         raise SystemExit(f'PERCEPTION_CONFIG {cfg} is outside Perception/, which the container does not see')
+    args = ' '.join(rel(Path(d)) for d in clip_dirs)
+    from common import machine_command
+    host = machine_command('pose_command')
+    if host:   # a machine without docker (configs/machines.yaml): its FoundationPose environment runs run() on the host, same lock and time limit
+        import shlex
+        inner = (f"cd {shlex.quote(str(ROOT))} && " + (f'PERCEPTION_CONFIG={shlex.quote(rel(path(cfg)))} ' if cfg else '') +
+                 f"exec timeout -s KILL {P['timeout_s']} {shlex.join(host)} -u scripts/poses.py run --mesh {mesh or CFG['assets']['mesh']} "
+                 f"--threads {P['threads']} --seed {P['seed']} {args}")
+        Path(CFG['paths']['gpu_lock']).parent.mkdir(parents=True, exist_ok=True)
+        return subprocess.run(['flock', CFG['paths']['gpu_lock'], 'bash', '-c', inner]).returncode
     env = f"-e {c['python_env']}" + (f' -e PERCEPTION_CONFIG={rel(path(cfg))}' if cfg else '')
     running = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', name], capture_output=True, text=True).stdout.strip() == 'true'
     if not running:
         subprocess.run(['docker', 'start', name], check=True, capture_output=True)
-    args = ' '.join(rel(Path(d)) for d in clip_dirs)
     inner = (f"docker exec {env} {name} timeout -s KILL {P['timeout_s']} python -u scripts/poses.py run --mesh {mesh or CFG['assets']['mesh']} "
              f"--threads {P['threads']} --seed {P['seed']} {args}; rc=$?; docker exec {name} pkill -KILL -f 'scripts/poses.py run' >/dev/null 2>&1; exit $rc")
     try:

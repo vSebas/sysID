@@ -1,4 +1,5 @@
-# Perception pipeline settings (the only settings file). Paths are relative to Perception/.
+# Perception pipeline settings. Paths are relative to Perception/. Per-machine differences (where the recordings are, how the FoundationPose and
+# SIMPLE stages are started without docker) are in configs/machines.yaml, laid over this file.
 # Frames: world = robot base (z up), metres; times in seconds since the first trajectory row (step_start) of the recording.
 # FoundationPose poses are object-in-own-camera; input.json cameras[view].W is base_from_camera. Exposure settings are in 100 us units.
 # The method: the pose from colour and depth (FoundationPose register per frame) with two corrections, the depth-colour gap (depth_lag) and
