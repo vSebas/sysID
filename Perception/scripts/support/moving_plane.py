@@ -46,12 +46,6 @@ class TrayKinematics:
         tq=np.clip(np.atleast_1d(np.asarray(tq,float)),self.t[0],self.t[-1]);R=self.rot(tq).as_matrix()
         wb=self.rot(tq,1);ab=self.rot(tq,2)   # body-frame rate and its time derivative; omega_w = R wb, alpha_w = R d(wb)/dt (R wb x wb = 0)
         return dict(t=tq,R=R,p=self.pos(tq),v0=self.pos(tq,1),a0=self.pos(tq,2),omega=np.einsum("nij,nj->ni",R,wb),alpha=np.einsum("nij,nj->ni",R,ab))
-    def residual_stats(self):
-        """Raw-minus-smoothed deviation at the sample times (mm, deg): what the smoothing removed, i.e. measurement noise plus any real
-        high-frequency motion; plus the smoothing / grid parameters and the actual sample spacing."""
-        dp=np.linalg.norm(self.raw_p-self.pos(self.t),axis=1);da=np.degrees(np.linalg.norm((self.rot(self.t).inv()*Rotation.from_matrix(self.raw_R)).as_rotvec(),axis=1))
-        return dict(position_mm=dict(median=float(1000*np.median(dp)),p90=float(1000*np.percentile(dp,90)),max=float(1000*dp.max())),rotation_deg=dict(median=float(np.median(da)),p90=float(np.percentile(da,90)),max=float(da.max())),
-            smoothing=dict(method="time-aware local polynomial on a uniform grid, then cubic / rotation splines",window=self.window,order=self.order,window_s=float((self.window-1)*self.grid_dt),grid_dt_s=self.grid_dt,grid_points=int(len(self.tg))),sample_spacing=self.spacing)
 
 def world_to_tray_state(p,Rb,v,w,kin):
     """Box world pose/velocity (p, Rb, world linear velocity v of the COM, world angular velocity w) -> relative state at one kinematics sample
