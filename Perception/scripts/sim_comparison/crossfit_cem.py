@@ -46,7 +46,7 @@ Run on Jedi inside the SIMPLE container (main/ at /workspace, SysID/scripts at /
 of optimizer_scaling_test.py ran with the library's own kernel choice ('auto'). The scans beside which these fits are shown ran with Haswell
 kernels (SIMPLE's rollouts then differ by up to 0.01 mm per slide); the Isaac poses are the stored ones.
   D=/data/franka/sebasmp; E=/opt/conda/envs/simple; UDOCKER_DIR=$D/udocker TMPDIR=$D/tmp nice -n 19 $D/venv/bin/udocker --quiet run --nobanner
-    --volume=$D/main:/workspace --volume=$D/Physics-Grounded_WMs/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception
+    --volume=$D/sysID:/workspace --volume=$D/sysID/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception
     --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl --env=CONDA_PREFIX=$E --env=LD_LIBRARY_PATH=$E/lib --env=LANG=C.UTF-8 --env=PYTHONDONTWRITEBYTECODE=1
     --env=OPENBLAS_NUM_THREADS=1 --env=OMP_NUM_THREADS=1 --env=MKL_NUM_THREADS=1 [--env=CROSSFIT_CEM_PROGRESS=/sebtmp/crossfit_cem_progress.log]
     --env=PATH=$E/bin:/opt/conda/bin:/usr/bin:/bin simple python scripts/sim_comparison/crossfit_cem.py --run S | C,1,2 | 3 [--workers 8]

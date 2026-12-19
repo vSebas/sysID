@@ -43,7 +43,7 @@ friction] of the ensemble mean after every update.
 Runs inside the SIMPLE container on Jedi, main/ at /workspace, SysID/scripts at /mnt, a scratch folder at /sebtmp (journal: one JSON line per
 finished fit, a rerun skips them), without OPENBLAS_CORETYPE (see sim_only_study.py):
   D=/data/franka/sebasmp; E=/opt/conda/envs/simple; UDOCKER_DIR=$D/udocker TMPDIR=$D/tmp nice -n 19 $D/venv/bin/udocker --quiet run --nobanner \
-    --volume=$D/main:/workspace --volume=$D/Physics-Grounded_WMs/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception \
+    --volume=$D/sysID:/workspace --volume=$D/sysID/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception \
     --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl --env=CONDA_PREFIX=$E --env=LD_LIBRARY_PATH=$E/lib --env=LANG=C.UTF-8 --env=PYTHONDONTWRITEBYTECODE=1 \
     --env=OPENBLAS_NUM_THREADS=1 --env=OMP_NUM_THREADS=1 --env=MKL_NUM_THREADS=1 \
     --env=PATH=$E/bin:/opt/conda/bin:/usr/bin:/bin simple python scripts/sim_comparison/optimizer_scaling_test.py --check

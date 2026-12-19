@@ -8,10 +8,10 @@
 # last digits differ, which is enough to move the scalar search on the rough cost. With the Haswell kernels the stored Pacman numbers of
 # 2026-12-04 come out to the last digit. KERNELS=native run_jedi.sh ... leaves the choice to the CPU; SIM_PYTHON=... another Python for the script.
 D=/data/franka/sebasmp; E=/opt/conda/envs/simple
-cd $D/main/Perception || exit 1
+cd $D/sysID/Perception || exit 1
 export UDOCKER_DIR=$D/udocker TMPDIR=$D/tmp MPLCONFIGDIR=$D/tmp/mpl PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 [ "$KERNELS" = native ] || export OPENBLAS_CORETYPE=Haswell
-export SIM_WORKER_SIMPLE="$D/venv/bin/udocker --quiet run --nobanner --volume=$D/main:/workspace --workdir=/workspace/Perception --env=HOME=/tmp \
+export SIM_WORKER_SIMPLE="$D/venv/bin/udocker --quiet run --nobanner --volume=$D/sysID:/workspace --workdir=/workspace/Perception --env=HOME=/tmp \
 --env=CONDA_DIR=/opt/conda --env=CONDA_PREFIX=$E --env=LD_LIBRARY_PATH=$E/lib --env=LANG=C.UTF-8 --env=LC_ALL=C.UTF-8 --env=PYTHONDONTWRITEBYTECODE=1 \
 --env=OPENBLAS_NUM_THREADS=1 --env=OMP_NUM_THREADS=1 --env=MKL_NUM_THREADS=1 ${OPENBLAS_CORETYPE:+--env=OPENBLAS_CORETYPE=$OPENBLAS_CORETYPE} \
 --env=PATH=$E/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin simple python scripts/sim_comparison/mujoco_fit.py --serve simple"

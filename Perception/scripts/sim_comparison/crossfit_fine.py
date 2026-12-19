@@ -20,7 +20,7 @@ the fitted friction. Where a true friction of the study was run, every stored nu
 
 Run on Jedi inside the SIMPLE container, as the study (it holds MuJoCo 3.16 too; main/ at /workspace, tmp/ at /sebtmp for the journal):
   D=/data/franka/sebasmp; E=/opt/conda/envs/simple; UDOCKER_DIR=$D/udocker TMPDIR=$D/tmp nice -n 19 $D/venv/bin/udocker --quiet run --nobanner
-    --volume=$D/main:/workspace --volume=$D/Physics-Grounded_WMs/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception
+    --volume=$D/sysID:/workspace --volume=$D/sysID/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception
     --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl --env=CONDA_PREFIX=$E --env=LD_LIBRARY_PATH=$E/lib --env=LANG=C.UTF-8 --env=PYTHONDONTWRITEBYTECODE=1
     --env=OPENBLAS_NUM_THREADS=1 --env=OMP_NUM_THREADS=1 --env=MKL_NUM_THREADS=1 [--env=OPENBLAS_CORETYPE=Haswell]
     --env=PATH=$E/bin:/opt/conda/bin:/usr/bin:/bin simple python scripts/sim_comparison/crossfit_fine.py [--mus 0.45,0.6,0.8] [--check 0.7] [--workers 15]

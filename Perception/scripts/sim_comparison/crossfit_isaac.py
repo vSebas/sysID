@@ -19,7 +19,7 @@ For reference the output carries simple->mujoco and mujoco->simple (and the self
 (0.2, 0.35, 0.5, 0.7, 1.0) and crossfit_fine.json (0.45, 0.6, 0.8).
 
 Run on Jedi (numeric kernels OPENBLAS_CORETYPE=Haswell in both stages, as crossfit_fine.json):
-  poses:  cd /data/franka/sebasmp/main/Perception; export ISAAC=1 ISAAC_CPUS=40-43 ISAAC_LOG=/data/franka/sebasmp/tmp/crossfit_isaac_worker.log
+  poses:  cd /data/franka/sebasmp/sysID/Perception; export ISAAC=1 ISAAC_CPUS=40-43 ISAAC_LOG=/data/franka/sebasmp/tmp/crossfit_isaac_worker.log
           source <(head -n -1 scripts/sim_comparison/run_jedi.sh)
           nice -n 19 $D/sim_env/bin/python scripts/sim_comparison/crossfit_isaac.py poses --out /data/franka/sebasmp/tmp/crossfit_isaac_poses.json
   fits:   the udocker command at the top of crossfit_fine.py with --env=OPENBLAS_CORETYPE=Haswell and

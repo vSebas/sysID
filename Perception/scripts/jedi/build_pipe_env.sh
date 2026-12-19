@@ -5,10 +5,10 @@
 #    packages of requirements.lock.txt with PyTorch built for the RTX 5090 cards (cu128), linked as Perception/.venv so that the commands of
 #    the README are the same as on Pacman;
 # 2. SAM2 (external/sam2 at the commit Pacman uses);
-# 3. links to the recordings (Perception/data) and to what FoundationPose needs (its code and weights, set up by build_fp_env.sh under main/Perception).
+# 3. the link to the recordings (Perception/data).
 # The SAM2 weights (checkpoints/sam2.1_hiera_tiny.pt, prepare.sam2_checkpoint) are copied from Pacman; they are not downloaded here.
 set -x
-D=/data/franka/sebasmp; E=$D/pipe_env; R=$(cd "$(dirname "$0")/../.." && pwd); OLD=$D/main/Perception
+D=/data/franka/sebasmp; E=$D/pipe_env; R=$(cd "$(dirname "$0")/../.." && pwd)
 export UV_CACHE_DIR=$D/uv_cache UV_PYTHON_INSTALL_DIR=$D/uv_python TMPDIR=$D/tmp PATH=$HOME/.local/bin:$PATH
 mkdir -p $D/tmp $R/external $R/checkpoints $R/results
 [ -d $E ] || uv venv --python 3.12 $E || exit 1
@@ -20,7 +20,5 @@ $PIP -r $D/tmp/pipe_requirements.txt || exit 3
 SAM2_BUILD_CUDA=0 $PIP --no-deps -e $R/external/sam2 || exit 5
 [ -e $R/.venv ] || ln -s $E $R/.venv
 [ -e $R/data ] || ln -s /data/franka/experiments $R/data   # the recordings where the recording software writes them (read-only)
-[ -e $R/external/FoundationPose ] || ln -s $OLD/external/FoundationPose $R/external/FoundationPose
-[ -e $R/checkpoints/foundationpose ] || ln -s $OLD/checkpoints/foundationpose $R/checkpoints/foundationpose
 cd $R && .venv/bin/python -c "import torch, sam2, cv2, h5py, yaml, scipy, matplotlib; print('torch', torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0)); print('sam2', sam2.__file__)" || exit 6
 echo BUILD_OK

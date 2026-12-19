@@ -37,7 +37,7 @@ C  noise: independent Gaussian noise per row (position per axis, rotation vector
 Runs inside the SIMPLE container on Jedi (it also holds MuJoCo 3.16), main/ mounted at /workspace, SysID/scripts at /mnt, a scratch folder
 at /sebtmp for the journal of finished tasks (one JSON line per task; a rerun skips what the journal holds; every task in its own process):
   D=/data/franka/sebasmp; E=/opt/conda/envs/simple; UDOCKER_DIR=$D/udocker TMPDIR=$D/tmp nice -n 19 $D/venv/bin/udocker --quiet run --nobanner \
-    --volume=$D/main:/workspace --volume=$D/Physics-Grounded_WMs/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception \
+    --volume=$D/sysID:/workspace --volume=$D/sysID/SysID/scripts:/mnt --volume=$D/tmp:/sebtmp --workdir=/workspace/Perception \
     --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl --env=CONDA_PREFIX=$E --env=LD_LIBRARY_PATH=$E/lib --env=LANG=C.UTF-8 --env=PYTHONDONTWRITEBYTECODE=1 \
     --env=OPENBLAS_NUM_THREADS=1 --env=OMP_NUM_THREADS=1 --env=MKL_NUM_THREADS=1 \
     --env=PATH=$E/bin:/opt/conda/bin:/usr/bin:/bin simple python scripts/sim_comparison/sim_only_study.py --run A,B,C1J01,C1,C1J,CHK,C1T,C1X,C2 --workers 22

@@ -125,7 +125,7 @@ variable `PERCEPTION_MACHINE`.
 Setting up Jedi, once (everything stays in `/data/franka/sebasmp`; the repository must be on `/data`, the results are written inside it):
 
 ```sh
-bash Perception/scripts/jedi/build_fp_env.sh     # FoundationPose environment (already built; its code and weights are in main/Perception)
+bash Perception/scripts/jedi/build_fp_env.sh     # FoundationPose environment (needs external/FoundationPose and checkpoints/foundationpose, copied from Pacman)
 bash Perception/scripts/jedi/build_pipe_env.sh   # host environment with SAM2, linked as Perception/.venv; links data/ to /data/franka/experiments
 # copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt and results/inputs/ (selections, capture settings; results/ is not in git)
 ```
@@ -134,8 +134,6 @@ Checked on 2026-12-18 with collection232 run 16 from the raw recording (propose,
 EKI fits, predictions, reports): 27 minutes in all, poses 0.6 s per frame; friction 0.353 left / 0.348 right, stop prediction 2.6 % / 2.5 %
 (Pacman's stored 0.356 / 0.350 and 2.3 % were analysed together with run 18). The SAM2 masks are not bit-identical between the machines (other
 graphics card and PyTorch build): the measured gap was 8.86 ms + 4.77 mm / 13.02 ms on Jedi against 8.94 ms + 4.92 mm / 12.73 ms on Pacman.
-The scripts `run_fp.sh`, `run_fric.sh`, `run_all3d.sh`, `run_jedi_in.sh` and `run_sweep.sh` in `scripts/jedi/` are the launchers of earlier
-tests and still point to the old copy in `/data/franka/sebasmp/main`.
 
 ## The stages
 

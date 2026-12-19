@@ -4,7 +4,7 @@ Only the simulator changes. Per throw: the start state measured from the recordi
 local-fit start velocities, lifted out of the table), one friction for all, the box / time step of the fit config. Nothing is fitted.
 
 Run on Jedi from Perception/ (SIMPLE in its container and Isaac Sim in isaac_env are started as workers by the lines of run_jedi.sh):
-  cd /data/franka/sebasmp/main/Perception
+  cd /data/franka/sebasmp/sysID/Perception
   source <(head -n -1 scripts/sim_comparison/run_jedi.sh)                    # SIMPLE and MuJoCo
   nice -n 19 $D/sim_env/bin/python scripts/sim_comparison/whitepaper_rollouts.py
 With Isaac Sim as well: before the source line,  export ISAAC=1 ISAAC_CPUS=40-43

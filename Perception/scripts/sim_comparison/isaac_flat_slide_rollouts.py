@@ -22,7 +22,7 @@ not be set), started as in the three-simulator runs (run_jedi.sh with ISAAC=1, f
 container run of SIMPLE and MuJoCo, A_with_isaac = its host run of 9 Dec with Isaac Sim) is compared with it, slide by slide.
 
 Run on Jedi (the host's sim_env; SIMPLE in its container and Isaac Sim in isaac_env as workers of mujoco_fit.py):
-  cd /data/franka/sebasmp/main/Perception
+  cd /data/franka/sebasmp/sysID/Perception
   export ISAAC=1 ISAAC_CPUS=40-43 ISAAC_LOG=/data/franka/sebasmp/tmp/isaac_flat_slide_worker.log
   source <(head -n -1 scripts/sim_comparison/run_jedi.sh)
   nice -n 19 $D/sim_env/bin/python scripts/sim_comparison/isaac_flat_slide_rollouts.py [--kernel-check FILE]
