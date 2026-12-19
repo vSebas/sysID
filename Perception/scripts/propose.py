@@ -1,4 +1,4 @@
-"""Proposed selection of a hand-throw recording (overview --propose): every throw in the recording as a selection entry (window, seed row,
+"""Proposed selection of a hand-throw recording (propose): every throw in the recording as a selection entry (window, seed row,
 SAM2 prompts of both cameras, motion_intervals_s, release_landing_s; format in scripts/clips.py), with an exception list for the reviewer.
 Nothing here needs a hand-given prompt; the reviewed selections stay the reference (an existing file is never overwritten).
 
@@ -470,7 +470,7 @@ def throw_image(c, rows, clock, f):
 
 
 def propose(src, out):
-    """overview --propose: the proposed selection of one hand-throw recording, <out>/<collection>_<run>_proposed.json (selection format, an
+    """propose: the proposed selection of one hand-throw recording, <out>/<collection>_<run>_proposed.json (selection format, an
     existing file is never overwritten), a check image per throw in <out>/<collection>_<run>_proposed/, and the stage checks. The CPU scan runs
     without the GPU lock; the SAM2 tracking takes it."""
     from clips import Sam2
@@ -544,7 +544,7 @@ def write_proposal(source, f, cands, dropped, gpu_s):
         if rec is None:
             c['exceptions'].append(f'no capture-settings record for {source}: settings unknown (add one before prepare)')
         entries.append(dict(source=source, clip=clip, **c['entry'], settings=settings, reviewed=False,
-                            note='Proposed by overview --propose (scripts/propose.py). A reviewer sets reviewed to true after checking it.',
+                            note='Proposed by propose (scripts/propose.py). A reviewer sets reviewed to true after checking it.',
                             proposal=dict(rest_s=[round(float(clock[rows[c['k0']]]), 3), round(float(clock[rows[c['k1']]]), 3)], travel_px=c['travel_px'],
                                           slide_rows=c['slide_rows'], moving_slide_rows=c['moving_slide_rows'],
                                           peak_speed_px_s=c['peak_speed_px_s'], exceptions=c['exceptions'], image=rel(img),
@@ -552,7 +552,7 @@ def write_proposal(source, f, cands, dropped, gpu_s):
                                                           **{v: [[None if not np.isfinite(x) else round(float(x), 1) for x in p] for p in c['track'][v]['centroid']] for v in VIEWS},
                                                           height_above_rest_mm=[None if not np.isfinite(x) else round(float(x), 1) for x in c['height_above_rest_mm']]))))
     N = dict(time_base='step_start', source=source,
-             note=f'Proposed selection of {source} by overview --propose on {time.strftime("%Y-%m-%d")} (scripts/propose.py, settings: propose section of the config). '
+             note=f'Proposed selection of {source} by propose on {time.strftime("%Y-%m-%d")} (scripts/propose.py, settings: propose section of the config). '
                   'Review the entries listed under exceptions first; every entry carries its check image. Labels are on the step_start clock.',
              settings_used=PR, rests=len(cands), rests_dropped_cpu=dict(Counter(x['rule'] for x in dropped)), gpu_lock_s=round(gpu_s, 1), runs=entries,
              exceptions=[dict(clip=e['clip'], start_s=e['start_s'], reasons=e['proposal']['exceptions'], look=e['proposal']['image']) for e in entries if e['proposal']['exceptions']],

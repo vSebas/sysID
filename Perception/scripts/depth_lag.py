@@ -508,14 +508,9 @@ def correct_clip(rec, cache=None):
 
 def correct(set_name, only=None):
     """correct stage: prepare/depth_lag.npz and the check images for every prepared hand throw of a clip set (or only the named clips). Stops
-    before writing anything when a hand throw has no measured gap values and no opt-out. A tray clip keeps its recorded depth (the gap is
-    measured on the fast slides of hand throws; the poses of a tray clip register on prepare/depth.npz, common.TRAY_KEYS) and is only named."""
+    before writing anything when a hand throw has no measured gap values and no opt-out."""
     from clips import clip_index
     recs = [r for r in clip_index(set_name) if (not only or r['clip'] in only) and clip_file(path(r['folder']), 'record').exists()]
-    trays = [r['clip'] for r in recs if r['motion'] != 'hand throw']
-    if trays:
-        print(f"{len(trays)} tray clip(s) keep their recorded depth (no gap correction on a tray): {', '.join(trays[:4])}{', ...' if len(trays) > 4 else ''}", flush=True)
-    recs = [r for r in recs if r['motion'] == 'hand throw']
     missing = missing_values(recs)
     if missing:
         raise SystemExit(f"correct: {len(missing)} throw(s) of {set_name} have no measured depth-colour gap in depth_lag.values "

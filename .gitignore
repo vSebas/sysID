@@ -22,9 +22,6 @@ dist/
 .DS_Store
 Thumbs.db
 
-# Archived experiment data and retired outputs
-SysID/archive/
-
 # Perception runtime, source videos and generated outputs
 Perception/.venv/
 Perception/external/
@@ -32,6 +29,9 @@ Perception/checkpoints/
 Perception/data/
 Perception/results/
 
-# Links made on a machine whose recordings and environment live elsewhere (scripts/jedi/build_pipe_env.sh)
+# Links made on a machine whose recordings and environment live elsewhere (scripts/setup/build_pipe_env.sh)
 Perception/data
 Perception/.venv
+
+# One-off studies and the pipeline before 2026-12-19, kept on each machine only
+Perception/studies/

@@ -4,11 +4,11 @@
 # In the commands, {repo} is the repository folder and {perception} is Perception/.
 
 jedi:                                 # lab machine: no docker rights, two graphics cards, everything of ours under /data/franka/sebasmp
-                                      # (the recordings: Perception/data is a link to /data/franka/experiments, made by scripts/jedi/build_pipe_env.sh)
+                                      # (the recordings: Perception/data is a link to /data/franka/experiments, made by scripts/setup/build_pipe_env.sh)
   paths:
     gpu_lock: /data/franka/sebasmp/tmp/sia_perception_gpu.lock
   containers:
-    # FoundationPose on the host: the environment built by scripts/jedi/build_fp_env.sh. The graphics card is CUDA_VISIBLE_DEVICES of the
+    # FoundationPose on the host: the environment built by scripts/setup/build_fp_env.sh. The graphics card is CUDA_VISIBLE_DEVICES of the
     # calling shell (default 0).
     pose_command: env TMPDIR=/data/franka/sebasmp/tmp nice -n 10 /data/franka/sebasmp/fp_env/bin/python
     # SIMPLE in the udocker image `simple`, the repository mounted at /workspace; the command to run is added as the last argument.

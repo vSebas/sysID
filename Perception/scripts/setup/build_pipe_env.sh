@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host side of the pipeline on Jedi, everything inside /data/franka/sebasmp (no admin rights, no docker). Run once from anywhere:
-#   bash Perception/scripts/jedi/build_pipe_env.sh
-# 1. the Python environment of the host stages (overview, prepare with SAM2, lag, correct, analyse, friction plan, reports): pipe_env, the
+#   bash Perception/scripts/setup/build_pipe_env.sh
+# 1. the Python environment of the host stages (propose and prepare with SAM2, lag, correct, analyse, friction plan, reports): pipe_env, the
 #    packages of requirements.lock.txt with PyTorch built for the RTX 5090 cards (cu128), linked as Perception/.venv so that the commands of
 #    the README are the same as on Pacman;
 # 2. SAM2 (external/sam2 at the commit Pacman uses);

@@ -119,5 +119,5 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: meshcat matplotlib 
 RUN printf '\n# Default environment for interactive SIMPLE sessions.\nsource /opt/conda/etc/profile.d/conda.sh\nconda activate simple\n' >> /root/.bashrc
 
 EXPOSE 7000
-WORKDIR /workspace/SysID/scripts
+WORKDIR /workspace/Perception
 CMD ["/bin/bash"]
