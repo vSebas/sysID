@@ -11,15 +11,27 @@ Two fixed RealSense D415 cameras film a small box (or a can) thrown by hand onto
 
 ## Run it
 
-Everything lives in `Perception/`; all commands run from there and all paths below are relative to it. With the recording in
-`data/collection233/run1`:
+Everything lives in `Perception/`; all commands run from there and all paths below are relative to it.
+
+Before the first run:
+
+1. **On Jedi, set your folder.** The environments and temporary files live in a folder of your own, named by `SIA_BASE`. Without it the
+   pipeline and the setup scripts stop with a message. Pacman does not need it.
+
+   ```sh
+   echo 'export SIA_BASE=/data/franka/<your folder>' >> ~/.bashrc && source ~/.bashrc
+   ```
+
+2. **Give the recording's exposure and gain** in `results/inputs/capture_settings.json`. They are not saved in the recordings, and the
+   pipeline refuses a recording without them.
+
+Then, with the recording in `data/collection233/run1`:
 
 ```sh
 .venv/bin/python -P scripts/pipeline.py run --set collection233_run1
 ```
 
-That is everything. It stops at the first stage that fails. Before it, add the recording's exposure and gain to
-`results/inputs/capture_settings.json`: they are not saved in the recordings, and the pipeline refuses a recording without them.
+That is everything. It stops at the first stage that fails.
 
 To look at a stage's result before going on, or to repeat a stage, run the stages one by one:
 
@@ -93,11 +105,9 @@ The commands are the same on both.
 
 - **Pacman**: FoundationPose and SIMPLE run in the docker containers `sia-foundationpose` and `sia-simple` (image of SIMPLE: `Dockerfile` in the repository root).
 - **Jedi** (no docker): FoundationPose runs in its own environment and SIMPLE under udocker, as set in `configs/machines.yaml`. Choose the
-  graphics card with `CUDA_VISIBLE_DEVICES`. First set `SIA_BASE` to your own folder on the machine (the environments and
-  temporary files go there); the setup scripts and the pipeline stop with a message when it is missing. Then set up once:
+  graphics card with `CUDA_VISIBLE_DEVICES`. With `SIA_BASE` set (see "Run it"), set up once:
 
 ```sh
-export SIA_BASE=/data/franka/<your folder>        # put this line in ~/.bashrc
 bash Perception/scripts/setup/build_fp_env.sh     # FoundationPose environment (needs external/FoundationPose and checkpoints/foundationpose from Pacman)
 bash Perception/scripts/setup/build_pipe_env.sh   # host environment with SAM2, linked as Perception/.venv; links data/ to /data/franka/experiments
 # copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt and results/inputs/
