@@ -1,4 +1,4 @@
-# Perception: friction of a thrown object from two cameras
+# Friction of a thrown object from two cameras
 
 Two fixed RealSense D415 cameras film a small box (or a can) thrown by hand onto a table. From a recording, the pipeline:
 
@@ -11,7 +11,8 @@ Two fixed RealSense D415 cameras film a small box (or a can) thrown by hand onto
 
 ## Run it
 
-From `Perception/`, with the recording in `data/collection233/run1`:
+Everything lives in `Perception/`; all commands run from there and all paths below are relative to it. With the recording in
+`data/collection233/run1`:
 
 ```sh
 .venv/bin/python -P scripts/pipeline.py run --set collection233_run1
@@ -90,7 +91,7 @@ analysed together; run 16 alone gives 0.353 / 0.348.
 
 The commands are the same on both.
 
-- **Pacman**: FoundationPose and SIMPLE run in the docker containers `sia-foundationpose` and `sia-simple` (image of SIMPLE: `../Dockerfile`).
+- **Pacman**: FoundationPose and SIMPLE run in the docker containers `sia-foundationpose` and `sia-simple` (image of SIMPLE: `Dockerfile` in the repository root).
 - **Jedi** (no docker): FoundationPose runs in its own environment and SIMPLE under udocker, as set in `configs/machines.yaml`. Choose the
   graphics card with `CUDA_VISIBLE_DEVICES`. Set up once, everything under `/data/franka/sebasmp`:
 
