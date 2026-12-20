@@ -93,9 +93,11 @@ The commands are the same on both.
 
 - **Pacman**: FoundationPose and SIMPLE run in the docker containers `sia-foundationpose` and `sia-simple` (image of SIMPLE: `Dockerfile` in the repository root).
 - **Jedi** (no docker): FoundationPose runs in its own environment and SIMPLE under udocker, as set in `configs/machines.yaml`. Choose the
-  graphics card with `CUDA_VISIBLE_DEVICES`. Set up once, everything under `/data/franka/sebasmp`:
+  graphics card with `CUDA_VISIBLE_DEVICES`. First set `SIA_BASE` to your own folder on the machine (the environments and
+  temporary files go there); the setup scripts and the pipeline stop with a message when it is missing. Then set up once:
 
 ```sh
+export SIA_BASE=/data/franka/<your folder>        # put this line in ~/.bashrc
 bash Perception/scripts/setup/build_fp_env.sh     # FoundationPose environment (needs external/FoundationPose and checkpoints/foundationpose from Pacman)
 bash Perception/scripts/setup/build_pipe_env.sh   # host environment with SAM2, linked as Perception/.venv; links data/ to /data/franka/experiments
 # copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt and results/inputs/

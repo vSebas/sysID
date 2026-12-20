@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host side of the pipeline on Jedi, everything inside /data/franka/sebasmp (no admin rights, no docker). Run once from anywhere:
+# Host side of the pipeline on Jedi, everything inside $SIA_BASE, your own folder on the machine (no admin rights, no docker). Run once from anywhere:
 #   bash Perception/scripts/setup/build_pipe_env.sh
 # 1. the Python environment of the host stages (propose and prepare with SAM2, lag, correct, analyse, friction plan, reports): pipe_env, the
 #    packages of requirements.lock.txt with PyTorch built for the RTX 5090 cards (cu128), linked as Perception/.venv so that the commands of
@@ -8,7 +8,7 @@
 # 3. the link to the recordings (Perception/data).
 # The SAM2 weights (checkpoints/sam2.1_hiera_tiny.pt, prepare.sam2_checkpoint) are copied from Pacman; they are not downloaded here.
 set -x
-D=/data/franka/sebasmp; E=$D/pipe_env; R=$(cd "$(dirname "$0")/../.." && pwd)
+D=${SIA_BASE:?Set SIA_BASE to your own folder on this machine first, for example: export SIA_BASE=/data/franka/<your folder> (put the line in ~/.bashrc)}; E=$D/pipe_env; R=$(cd "$(dirname "$0")/../.." && pwd)
 export UV_CACHE_DIR=$D/uv_cache UV_PYTHON_INSTALL_DIR=$D/uv_python TMPDIR=$D/tmp PATH=$HOME/.local/bin:$PATH
 mkdir -p $D/tmp $R/external $R/checkpoints $R/results
 [ -d $E ] || uv venv --python 3.12 $E || exit 1

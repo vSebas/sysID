@@ -1,8 +1,8 @@
 #!/bin/bash
-# FoundationPose environment for Jedi's RTX 5090 cards, everything inside /data/franka/sebasmp (no admin rights, no docker).
+# FoundationPose environment for Jedi's RTX 5090 cards, everything inside $SIA_BASE, your own folder on the machine (no admin rights, no docker).
 # Needs external/FoundationPose (the patched code) and checkpoints/foundationpose (the weights) in this clone, copied from Pacman.
 set -x
-D=/data/franka/sebasmp; E=$D/fp_env; FP=$(cd "$(dirname "$0")/../.." && pwd)/external/FoundationPose
+D=${SIA_BASE:?Set SIA_BASE to your own folder on this machine first, for example: export SIA_BASE=/data/franka/<your folder> (put the line in ~/.bashrc)}; E=$D/fp_env; FP=$(cd "$(dirname "$0")/../.." && pwd)/external/FoundationPose
 export UV_CACHE_DIR=$D/uv_cache UV_PYTHON_INSTALL_DIR=$D/uv_python TMPDIR=$D/tmp PATH=$HOME/.local/bin:$PATH
 export CUDA_HOME=/usr/local/cuda-12.4; export PATH=$CUDA_HOME/bin:$PATH; export TORCH_CUDA_ARCH_LIST="9.0+PTX"   # the host nvcc (12.4) does not know the 5090 (sm_120); PTX is compiled for it at load time
 mkdir -p $D/tmp

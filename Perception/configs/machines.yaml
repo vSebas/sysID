@@ -1,20 +1,21 @@
 # Per-machine settings, laid over configs/pipeline.yaml (and over a config named by PERCEPTION_CONFIG) by scripts/common.py.
 # The entry that applies: the one named by the environment variable PERCEPTION_MACHINE, else the one whose name starts the host name.
 # No entry (Pacman): the pipeline's own settings hold, with FoundationPose and SIMPLE in their docker containers.
-# In the commands, {repo} is the repository folder and {perception} is Perception/.
+# In the commands, {repo} is the repository folder and {perception} is Perception/. {base} is the environment variable SIA_BASE: your own folder
+# on the machine, holding the environments and temporary files (set it once, e.g. in ~/.bashrc; the pipeline stops with a message when it is missing).
 
-jedi:                                 # lab machine: no docker rights, two graphics cards, everything of ours under /data/franka/sebasmp
+jedi:                                 # lab machine: no docker rights, two graphics cards, everything of ours under {base}
                                       # (the recordings: Perception/data is a link to /data/franka/experiments, made by scripts/setup/build_pipe_env.sh)
   paths:
-    gpu_lock: /data/franka/sebasmp/tmp/sia_perception_gpu.lock
+    gpu_lock: '{base}/tmp/sia_perception_gpu.lock'
   containers:
     # FoundationPose on the host: the environment built by scripts/setup/build_fp_env.sh. The graphics card is CUDA_VISIBLE_DEVICES of the
     # calling shell (default 0).
-    pose_command: env TMPDIR=/data/franka/sebasmp/tmp nice -n 10 /data/franka/sebasmp/fp_env/bin/python
+    pose_command: env TMPDIR={base}/tmp nice -n 10 {base}/fp_env/bin/python
     # SIMPLE in the udocker image `simple`, the repository mounted at /workspace; the command to run is added as the last argument.
     simple_command: >-
-      env UDOCKER_DIR=/data/franka/sebasmp/udocker TMPDIR=/data/franka/sebasmp/tmp nice -n 10 /data/franka/sebasmp/venv/bin/udocker --quiet run
-      --nobanner --volume={repo}:/workspace --workdir=/workspace/Perception --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl
+      env UDOCKER_DIR={base}/udocker TMPDIR={base}/tmp nice -n 10 {base}/venv/bin/udocker --quiet run
+      --nobanner --volume={repo}:/workspace --workdir=/workspace/Perception --env=SIA_BASE={base} --env=HOME=/tmp --env=MPLCONFIGDIR=/tmp/mpl
       --env=CONDA_DIR=/opt/conda --env=CONDA_PREFIX=/opt/conda/envs/simple --env=CMAKE_PREFIX_PATH=/opt/conda/envs/simple
       --env=LD_LIBRARY_PATH=/opt/conda/envs/simple/lib --env=LANG=C.UTF-8 --env=LC_ALL=C.UTF-8
       --env=PATH=/opt/conda/envs/simple/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin simple bash -c

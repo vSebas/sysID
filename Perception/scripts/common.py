@@ -80,8 +80,22 @@ def _overlay(base, over):
             base[k] = v
 
 
+def _with_base(x, name):
+    """Machine settings with {base} replaced by the environment variable SIA_BASE: the user's own folder on that machine, which holds the
+    environments and temporary files (set once per user; scripts/setup builds into it)."""
+    if isinstance(x, dict):
+        return {k: _with_base(v, name) for k, v in x.items()}
+    if isinstance(x, str) and '{base}' in x:
+        base = os.environ.get('SIA_BASE')
+        if not base:
+            raise SystemExit(f'Set SIA_BASE to your own folder on this machine before running the pipeline (configs/machines.yaml, {name}, needs it), '
+                             f'for example:  export SIA_BASE=/data/franka/<your folder>   (put the line in ~/.bashrc)')
+        return x.replace('{base}', base.rstrip('/'))
+    return x
+
+
 MACHINE, _settings = _machine()   # per-machine settings laid over the config (paths, how the FoundationPose and SIMPLE stages are started)
-_overlay(CFG, _settings)
+_overlay(CFG, _with_base(_settings, MACHINE))
 
 
 def machine_command(key):
