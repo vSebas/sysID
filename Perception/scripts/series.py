@@ -512,7 +512,7 @@ def analyse_checks(clips, dd, checks):
         if 'FP-L' not in C['methods']:   # the left camera's checks need only the left pose
             continue
         clip, ph, mL = C['rec']['clip'], C['phase'], C['methods']['FP-L']
-        look = f"{rel(clip_file(C['o'], 'analysis_check'))} (analyse --plot)"
+        look = f"{rel(clip_file(C['o'], 'analysis_check'))} (analyse)"
         slide = [k for k in range(C['n']) if ph[k] == 'slide']
         rej = {m['cam']: sum(1 for k in slide if m['ok'][k] and not m['acc'][k]) for m in C['methods'].values()}
         est = {m['cam']: sum(1 for k in slide if m['ok'][k]) for m in C['methods'].values()}

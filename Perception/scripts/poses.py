@@ -266,7 +266,7 @@ def pose_checks(clip, ext=None):
         n, T = np.array(plane['normal']), np.einsum('ij,njk->nik', W, q['poses_cam'][rest])
         h = (T[:, :3, 3] @ n - plane['d_m'] - 0.5 * np.abs(np.einsum('i,nij->nj', n, T[:, :3, :3])) @ ext) * 1000   # lowest corner above the plane, mm
         below[v], lowest[v], rest_n[v] = int((h < -K_['below_table_rest_mm']).sum()), round(float(h.min()), 1), len(rest)
-    n_rows, look = len(ok), f"{rel(clip_file(clip, 'pose_check'))} (poses --pose-check)"
+    n_rows, look = len(ok), f"{rel(clip_file(clip, 'pose_check'))} (poses)"
     out = [check('rows without a pose', max(missing.values()) <= K_['rows_without_pose'],
                  ', '.join(f'{v} {k} of {n_rows}' + (f' (and {lost[v]} without depth after the frame shift)' if lost.get(v) else '') for v, k in missing.items()),
                  f"at most {K_['rows_without_pose']} per camera" if K_['rows_without_pose'] else 'none', f"{look} and the errors in {rel(clip_file(clip, 'poses_log', 'left'))} / right",

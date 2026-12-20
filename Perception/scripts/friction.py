@@ -412,6 +412,11 @@ def plan(clips, out):
         us = [th['clip'] for th in main.values() if th['source'].startswith(g) and th['usable'] and th['clip'] not in p['first_pass']['train']]
         if us:
             p['second_pass'][g] = us
+    listed = [g for groups in F['first_pass'].values() for g in groups] + list(F['second_pass'])
+    for src in sorted({th['source'] for th in main.values() if not any(th['source'].startswith(g) for g in listed)}):   # a recording the config does not list: its own fit
+        us = [th['clip'] for th in main.values() if th['source'] == src and th['usable']]
+        if us:
+            p['second_pass'][src] = us
     meta['plan'], meta['configs'] = p, {}
     cylinder = bool(sim_body(obj)[1])
     observation = 'position_only (cylinder: the spin about the axis is not observable)' if cylinder else F['observation']

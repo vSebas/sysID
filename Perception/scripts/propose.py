@@ -469,19 +469,17 @@ def throw_image(c, rows, clock, f):
     return write_image(f, np.vstack(tiles))
 
 
-def propose(src, out):
-    """propose: the proposed selection of one hand-throw recording, <out>/<collection>_<run>_proposed.json (selection format, an
-    existing file is never overwritten), a check image per throw in <out>/<collection>_<run>_proposed/, and the stage checks. The CPU scan runs
+def propose(src, f):
+    """propose: the proposed selection of one hand-throw recording, the file f (selection format, an existing file is never
+    overwritten), a check image per throw in the folder named like f without .json, and the stage checks. The CPU scan runs
     without the GPU lock; the SAM2 tracking takes it."""
     from clips import Sam2
     from common import gpu_lock
-    src, out = str(src), Path(out)
+    src, f = str(src), Path(f)
     source = src.rsplit('data/', 1)[-1].strip('/') if 'data/' in src else src
-    name = source.replace('/', '_')
-    f = out / f'{name}_proposed.json'
-    for x in (f, out / f'{name}_proposed'):   # the JSON and its check images: neither is ever overwritten
+    for x in (f, f.with_suffix('')):   # the JSON and its check images: neither is ever overwritten
         if x.exists():
-            raise SystemExit(f'{rel(x)} exists: a proposal is never overwritten (move it away to propose again)')
+            raise SystemExit(f'{rel(x)} exists: a selection is never overwritten (move it away to propose again)')
     t0 = time.time()
     ts = timestamps(run_dir(source))
     rows = distinct_rows(ts)
@@ -522,7 +520,7 @@ def write_proposal(source, f, cands, dropped, gpu_s):
     settings = dict(exposure=rec.get('exposure_setting'), gain=rec.get('gain')) if rec else dict(exposure=None, gain=None)
     col, run = source.split('/')
     entries, others = [], []
-    folder = f.parent / f.name.replace('.json', '')
+    folder = f.with_suffix('')
     folder.mkdir(parents=True)
     for c in cands:
         where = dict(rest_s=[round(float(clock[rows[c['k0']]]), 3), round(float(clock[rows[c['k1']]]), 3)], at_mm=[round(float(x) * 1000) for x in c['X']])
@@ -542,7 +540,7 @@ def write_proposal(source, f, cands, dropped, gpu_s):
             others.append(dict(where, rule='not_a_throw', why=c['why_not']))
             continue
         if rec is None:
-            c['exceptions'].append(f'no capture-settings record for {source}: settings unknown (add one before prepare)')
+            c['exceptions'].append(f'no capture-settings record for {source}: exposure and gain unknown (taken as automatic)')
         entries.append(dict(source=source, clip=clip, **c['entry'], settings=settings, reviewed=False,
                             note='Proposed by propose (scripts/propose.py). A reviewer sets reviewed to true after checking it.',
                             proposal=dict(rest_s=[round(float(clock[rows[c['k0']]]), 3), round(float(clock[rows[c['k1']]]), 3)], travel_px=c['travel_px'],

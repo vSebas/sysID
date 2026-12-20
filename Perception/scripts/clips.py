@@ -18,7 +18,7 @@ Selection JSON (one per clip set, see configs/pipeline.yaml clip_sets; propose w
 A clip name starts with what moves the box (common.MOTION: hand = a hand throw); an entry with another prefix is skipped. The seed row is the distinct row closest to start_s; the clip runs from it to the last distinct row with
 clock <= end_s; SAM2 is prompted on the seed row of each view and propagated forward; a clip longer than prepare.sam2_chunk_frames rows is propagated in chunks, each seeded with the last mask of the one before.
 """
-import hashlib, json, tempfile, time
+import hashlib, json, re, tempfile, time
 from pathlib import Path
 import numpy as np
 from common import CFG, CLIP_FILES, MOTION, VIEWS, motion_of, path, rel, write_json, write_image, clip_file
@@ -101,7 +101,7 @@ def prepare_checks(rec):
             if 'normal' in plane:
                 low += int((plane_heights(depth[k], K_, W, plane, vv, uu) < K['table_depth_margin_mm'] / 1000).sum())
         share[v] = low / with_depth if rest and with_depth and 'normal' in plane else None
-    look = f"{rel(clip_file(o, 'mask_check'))} (prepare --mask-check)"
+    look = f"{rel(clip_file(o, 'mask_check'))} (prepare)"
     J, S = K['mask_area_ratio'], K['table_px_share_rest']
     out = [check('rows with an empty mask', max(empty.values()) <= K['empty_mask_rows'], ', '.join(f'{v} {k} of {len(area)}' for v, k in empty.items()),
                  f"at most {K['empty_mask_rows']} per camera" if K['empty_mask_rows'] else 'none', look, rec['clip'], x=empty),
@@ -158,6 +158,8 @@ def setting_label(record, exposure, gain):
 
 def clip_set(set_name):
     """The config entry of a clip set; a clear message when the name is not in the config in use."""
+    if set_name not in CFG['clip_sets'] and re.fullmatch(r'collection\d+_run\d+', set_name):   # a recording's own set needs no config entry
+        CFG['clip_sets'][set_name] = dict(selection=f"{CFG['paths']['selections']}/{set_name}.json", folder=f"{CFG['paths']['clips']}/{set_name}")
     if set_name not in CFG['clip_sets']:
         raise SystemExit(f'No clip set {set_name!r} in the config. Clip sets there: {", ".join(CFG["clip_sets"])}')
     return CFG['clip_sets'][set_name]
@@ -202,9 +204,10 @@ def check_entry(e, records):
     if not e['end_s'] > e['start_s']:
         raise ValueError(f'{where}: need start_s < end_s')
     rec = capture_record(records, e['source'])
-    if rec is None:
-        raise ValueError(f'{where}: {e["source"]} has no capture-settings record (settings unknown)')
-    if (e['settings']['exposure'], e['settings']['gain']) != (rec.get('exposure_setting'), rec.get('gain')):
+    if rec is None:   # exposure and gain are not saved in the recordings: without a record only an entry that states none is accepted
+        if (e['settings']['exposure'], e['settings']['gain']) != (None, None):
+            raise ValueError(f'{where}: {e["source"]} has no capture-settings record, but the entry states settings {e["settings"]}')
+    elif (e['settings']['exposure'], e['settings']['gain']) != (rec.get('exposure_setting'), rec.get('gain')):
         raise ValueError(f'{where}: settings {e["settings"]} differ from the capture-settings record ({rec.get("exposure_setting")}, {rec.get("gain")}) (exposure in 100 us units)')
     for v in VIEWS:
         p = e['prompts'][v]
@@ -478,12 +481,12 @@ def depth_check(clip):
     return write_image(clip_file(clip, 'depth_check', make=True), np.vstack([legend, sheet]))
 
 
-def prepare(set_name, only=None, check_masks=False, check_depth=False):
+def prepare(set_name, only=None):
     """Prepare every selection entry of a clip set (or only the named clips) into <set folder>/<clip>/ (layout: common.CLIP_FILES): the images
     (rows, times, step_start_s, right_capture_s, camera_offset_ms, left, right BGR images), the depth (raw uint16 aligned depth of the same rows;
     scale ASSUMED 0.001 m/unit, frames over the RGB-depth offset limit zeroed and flagged) and the SAM2 masks (packed)
-    in prepare/, and the record input.json at the top, written last; with check_masks / check_depth also the mask / depth check
-    image (see mask_check, depth_check; drawn for clips prepared earlier too). A clip whose record exists is kept as it is when its entry still
+    in prepare/, and the record input.json at the top, written last; then the mask and the depth check image
+    (see mask_check, depth_check; drawn for clips prepared earlier too). A clip whose record exists is kept as it is when its entry still
     matches the record (entry_changes); otherwise prepare stops before writing anything and says what differs. The clips of one recording are
     prepared one after the other, its videos decoded and its depth streamed once for all of them (depth_frames)."""
     from common import object_of
@@ -528,10 +531,7 @@ def prepare(set_name, only=None, check_masks=False, check_depth=False):
         out = path(cs['folder']) / clip
         if clip_file(out, 'record').exists():
             print('KEEP', clip, '(already prepared)', flush=True)
-            if check_masks:
-                print(f'masks drawn in {rel(mask_check(out))}', flush=True)
-            if check_depth:
-                print(f'depth drawn in {rel(depth_check(out))}', flush=True)
+            print(f'masks drawn in {rel(mask_check(out))}; depth drawn in {rel(depth_check(out))}', flush=True)
             continue
         images, depth = read(p)
         np.savez_compressed(clip_file(out, 'images', make=True), rows=p['rows'], times=p['times'], camera_offset_ms=p['camera_offset_ms'], step_start_s=p['step_start_s'],
@@ -564,8 +564,5 @@ def prepare(set_name, only=None, check_masks=False, check_depth=False):
                                                                 scale_source='ASSUMPTION: 0.001 m per raw unit (earlier live SDK readback); not saved with the recordings'),
                     prepared_by='scripts/clips.py prepare')
         write_json(clip_file(out, 'record'), meta)
-        if check_masks:
-            print(f'masks drawn in {rel(mask_check(out))}', flush=True)
-        if check_depth:
-            print(f'depth drawn in {rel(depth_check(out))}', flush=True)
+        print(f'masks drawn in {rel(mask_check(out))}; depth drawn in {rel(depth_check(out))}', flush=True)
         print(f'PREPARED {clip}: {len(p["rows"])} rows {p["times"][0]:.3f}-{p["times"][-1]:.3f} s, seed row {int(p["rows"][0])}', flush=True)

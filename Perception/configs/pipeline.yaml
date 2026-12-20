@@ -9,10 +9,11 @@ paths:
   data: data                      # raw recordings data/<collectionNNN>/<run> (read-only)
   capture_settings: results/inputs/capture_settings.json   # exposure and gain of every recording (not saved in the recordings)
   clips: results/clips            # <clip set>/<clip>/: input.json + prepare/, poses/, analysis/ (layout: scripts/common.py CLIP_FILES; each clip set names its folder below)
-  analysis: results/analysis      # default --out of analyse: depth_correction.json (the analysis summary), read by report friction (--analysis)
-  friction: results/friction      # default --out of friction / report friction
-  pose_report: results/pose_report   # default --out of report pose
-  overview: results/overview      # default --out of propose
+  analysis: results/analysis      # default --out of analyse: depth_correction.json (the analysis summary), read by friction (--analysis)
+  friction: results/friction      # default --out of friction
+  pose_report: results/pose_report   # where analyse writes the pose report (with --out: there)
+  selections: results/inputs      # the selection <set>.json of a set named like its recording (collectionNNN_runN): where propose writes it
+  runs: results/runs              # `run --set NAME`: <NAME>/analysis and <NAME>/friction
   gpu_lock: /tmp/sia_perception_gpu.lock   # shared lock of every GPU job on this machine (not a pipeline file)
 
 assets:                             # the default object, the butter box (a clip set may name another object, see clip_sets.collection232_run18)
@@ -63,10 +64,10 @@ depth_lag:                          # the depth-colour gap (scripts/depth_lag.py
   phases: [flight, slide]           # rows corrected; rest and pre-release rows keep their recorded depth (the box is still, or not fitted)
   min_speed_m_s: 0.15               # the constant part applies, and the lag is measured, above this box speed
   region_px: 15                     # pixels around the box mask (and its shifted copy) that are moved
-  model: {left: two_part, right: time}   # `lag` proposes, per camera: time = the median lag; two_part = time part + constant part of along = a + b speed
+  model: {left: two_part, right: time}   # the measurement of `correct` gives, per camera: time = the median lag; two_part = time part + constant part of along = a + b speed
                                     # (time instead when the constant is under twice its standard error)
-  values:                           # per camera {frame_shift: frames, lag_ms: ms, const_mm: mm}, keyed by clip, run (collection/run) or clip set (first match). Measured
-                                    # with `pipeline.py lag --sets NAME` (paste its printed block); a throw without values stops `correct`. `recorded` = explicit opt-out,
+  values:                           # per camera {frame_shift: frames, lag_ms: ms, const_mm: mm}, keyed by clip, run (collection/run) or clip set (first match). A set
+                                    # without an entry here uses the values `correct` measures on it (<set folder>/lag_<set>.json; paste them here to fix them). `recorded` = explicit opt-out,
                                     # the recorded depth is kept. Where each value comes from: results/tests/_worker_logs/cleanup_2026-12-02.log.
     collection232/run16: {left: {frame_shift: 0, lag_ms: 8.94, const_mm: 4.92}, right: {frame_shift: 0, lag_ms: 12.73, const_mm: 0.0}}
     collection232/run18: {left: {frame_shift: 0, lag_ms: 10.51, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 9.36, const_mm: 0.0}}
@@ -82,7 +83,7 @@ depth_lag:                          # the depth-colour gap (scripts/depth_lag.py
     collection229/run14: {left: {frame_shift: 0, lag_ms: 9.23, const_mm: 0.0}, right: {frame_shift: 0, lag_ms: 12.56, const_mm: 0.0}}
                                     # the stored collection229 corrected depth and poses were made with per-throw leave-one-out values (the record in each clip's
                                     # prepare/depth_lag.npz), not with these run medians; rerunning `correct` there would change them.
-                                    # run12 right (depth setting A): the recorded lag, 28.8 ms, is above half the capture interval (16.8 ms), so `lag` pairs the next
+                                    # run12 right (depth setting A): the recorded lag, 28.8 ms, is above half the capture interval (16.8 ms), so the measurement pairs the next
                                     # depth frame and measures the residual, -5.74 ms (the stored clips: -5.1 to -6.4 per throw); 29.01 ms with frame_shift 0 (2026-12-03)
                                     # was the archived test's frame-0 median pasted by hand, which moved the flight rows about 40 px past the box (fixed 2026-12-05)
 

@@ -1,12 +1,12 @@
 """Depth-colour gap correction (config depth_lag). The depth image lags its colour image by a few milliseconds, so on a moving box the depth sits
-behind the colour mask. Two steps, between prepare and poses:
+behind the colour mask. One stage, between prepare and poses, in two steps:
 
-  pipeline.py lag --sets NAME [--out DIR]       measures the gap per run and camera from a set's own throws; writes DIR/lag_<sets>.json and
-                                                prints the depth_lag.values block to paste into the config (nothing else is changed)
-  pipeline.py correct --set NAME [--clips a,b]  writes prepare/depth_lag.npz next to prepare/depth.npz (never over it) and the two check images
-                                                (check_images). Every throw needs measured values for its clip, run or clip set in
-                                                depth_lag.values, or the explicit opt-out `recorded` there (the recorded depth is kept);
-                                                otherwise the stage stops before writing anything and names the lag command.
+  pipeline.py correct --set NAME [--clips a,b]  1. measures the gap per run and camera from the set's own throws (measure): writes
+                                                <set folder>/lag_<set>.json and prints the values;
+                                                2. writes prepare/depth_lag.npz next to prepare/depth.npz (never over it) and the two check images
+                                                (check_images), with the values of depth_lag.values where the config has an entry for the clip,
+                                                run or clip set (or the explicit opt-out `recorded`: the recorded depth is kept), else with the
+                                                values just measured. A throw with neither stops the stage before anything is written.
 
 Lag method (first measured in the archived test depth_lag): per row and camera, the colour mask and the box in the depth image (pixels within 60 px of the mask that lie
 8-60 mm above the clip's own raw table plane, poses.table_plane; the connected blob overlapping the mask's 45 px surroundings most, 0.3-3x the
@@ -42,6 +42,7 @@ import numpy as np
 from common import CFG, VIEWS, check, clip_file, motion_of, path, rel, write_image, write_json
 
 RECORDED = 'recorded'   # depth_lag.values entry: explicit opt-out, the recorded depth is kept
+MEASURED = {}           # the values `correct` measured on its clip set, per run and per clip set: used where depth_lag.values has no entry
 
 H_MID, H_LO, H_HI, MARGIN = 0.013, 0.008, 0.060, 60   # m, m, m, px (the lag method's planes and window)
 PAIR_MS, BIAS_MAX_MM, OUTLIER_MM = 5.0, 30.0, 60.0
@@ -319,7 +320,8 @@ def frames_later(meta, rows, v, k_shift, cache=None):
 def values_for(rec, v):
     """depth_lag.values of one clip and camera, and where they came from: the clip's own entry, else its run's (collection/run), else its clip
     set's (first match). An entry `recorded` (the whole key, or one camera) is the explicit opt-out: (RECORDED, key). (None, None) when no entry
-    has this camera."""
+    has this camera. Where the config has none, the values `correct` just measured on the clip set (MEASURED: the run's, else the clip set's),
+    named 'measured <key>'."""
     V = settings().get('values') or {}
     for key in (rec['clip'], rec['source'], rec.get('set')):
         if key not in V:
@@ -329,6 +331,10 @@ def values_for(rec, v):
             return RECORDED, key
         if x is not None:
             return dict(frame_shift=int(x.get('frame_shift', 0)), lag_ms=float(x.get('lag_ms', 0.0)), const_mm=float(x.get('const_mm', 0.0))), key
+    for key in (rec['source'], rec.get('set')):
+        x = (MEASURED.get(key) or {}).get(v)
+        if x is not None:
+            return dict(frame_shift=int(x['frame_shift']), lag_ms=float(x['lag_ms']), const_mm=float(x['const_mm'])), f'measured {key}'
     return None, None
 
 
@@ -338,7 +344,7 @@ def missing_values(recs):
 
 
 def measure(sets, out):
-    """lag stage: the lag method over the hand throws of the given clip sets, per clip set and camera (all its runs pooled) and per run and
+    """The gap measurement of `correct`: the lag method over the hand throws of the given clip sets, per clip set and camera (all its runs pooled) and per run and
     camera, on the recorded depth and, where the pooled median lag exceeds half the camera's capture interval, also on the depth frame one capture
     later; the proposed depth_lag.values at both levels (frame shift by that rule, then depth_lag.model[camera]: time = the median lag,
     two_part = the time part and the constant part of the fit, falling back to time when the constant is under twice its standard error). A run's few throws give a noisy value (the fit's standard errors are listed);
@@ -416,7 +422,7 @@ def measure(sets, out):
     f = path(out) / f"lag_{'_'.join(sets)}.json"
     write_json(f, res)
     import yaml
-    print(f'LAG measured on {len(recs)} hand throws; written to {rel(f)}. Proposed depth_lag.values (paste under depth_lag: values:), per clip set:')
+    print(f'LAG measured on {len(recs)} hand throws; written to {rel(f)}. Measured values (used where depth_lag.values has no entry; paste them there to fix them), per clip set:')
     print(yaml.safe_dump(blocks['clip_set'], sort_keys=True, default_flow_style=None))
     print('per run (few throws each; noisier):')
     print(yaml.safe_dump(blocks['run'], sort_keys=True, default_flow_style=None))
@@ -507,15 +513,25 @@ def correct_clip(rec, cache=None):
 
 
 def correct(set_name, only=None):
-    """correct stage: prepare/depth_lag.npz and the check images for every prepared hand throw of a clip set (or only the named clips). Stops
-    before writing anything when a hand throw has no measured gap values and no opt-out."""
-    from clips import clip_index
+    """correct stage: first the gap measured on the clip set's prepared hand throws (measure; <set folder>/lag_<set>.json), then
+    prepare/depth_lag.npz and the check images for every prepared hand throw of the set (or only the named clips). The values used are those of
+    depth_lag.values in the config where it has an entry for the clip, run or clip set, else the ones just measured (per run, else per clip
+    set). Stops before writing anything when a hand throw has neither and no opt-out."""
+    from clips import clip_index, clip_set
     recs = [r for r in clip_index(set_name) if (not only or r['clip'] in only) and clip_file(path(r['folder']), 'record').exists()]
+    res = measure([set_name], path(clip_set(set_name)['folder']))
+    MEASURED.clear()
+    MEASURED.update(res['proposed_values']['clip_set'])
+    MEASURED.update(res['proposed_values']['run'])
+    for src in sorted({r['source'] for r in recs}):
+        r0 = next(r for r in recs if r['source'] == src)
+        print('GAP', src, '; '.join(f"{v}: used {values_for(r0, v)[0]} (from {'the config, ' if not str(values_for(r0, v)[1]).startswith('measured') else ''}{values_for(r0, v)[1]}), "
+                                    f"measured now {(MEASURED.get(src) or {}).get(v)}" for v in VIEWS), flush=True)
     missing = missing_values(recs)
     if missing:
-        raise SystemExit(f"correct: {len(missing)} throw(s) of {set_name} have no measured depth-colour gap in depth_lag.values "
+        raise SystemExit(f"correct: {len(missing)} throw(s) of {set_name} have no depth-colour gap value "
                          f"({', '.join(f'{c} ({'/'.join(v)})' for c, v in list(missing.items())[:5])}{', ...' if len(missing) > 5 else ''}).\n"
-                         f"  Measure it:  .venv/bin/python -P scripts/pipeline.py lag --sets {set_name}   and paste the printed values under depth_lag: values:\n"
+                         f"  No value could be measured on these throws (see {rel(path(clip_set(set_name)['folder']) / f'lag_{set_name}.json')}). Give values under depth_lag: values:\n"
                          f"  or opt out:  depth_lag: values: {{{set_name}: recorded}}   (the recorded depth is kept; poses then sit behind the moving box)")
     cache, notes = {}, {}
     for r in recs:

@@ -11,7 +11,7 @@ started half way with the frames up to the split only). All settings are in `con
 own, and the pose's own position is used. Two corrections are always on:
 
 - **the depth-colour gap** (`depth_lag`): the depth image shows the box where it was a few milliseconds earlier than the colour image. The gap
-  is measured per recording and camera on the recording's own throws (`pipeline.py lag`) and the depth around the box is moved back onto the
+  is measured per recording and camera on the recording's own throws (the first step of `pipeline.py correct`) and the depth around the box is moved back onto the
   colour mask before the pose stage (`pipeline.py correct`). Without it the right camera's position sits 10-24 mm behind the moving box and
   the friction comes out 0.03-0.07 too high. The shift is the box's 3D displacement from the two-camera track, vertical part included, on
   every row where the two cameras' mask-centroid rays cross (one form, no height threshold, 2026-12-06); a row without a crossing gets the
@@ -36,7 +36,7 @@ the recordings (capture-settings file). Stored poses are never changed: the anal
 | `scripts/pipeline.py` | Command-line entry point, one sub-command per stage. |
 | `scripts/clips.py` | Recordings: clip index of a selection, clip preparation (rows, images, depth, SAM2 masks). |
 | `scripts/propose.py` | Proposed selection of a hand-throw recording (`propose`): rests of the box, SAM2 tracking back, window, seed, prompts, labels, exceptions. |
-| `scripts/depth_lag.py` | The depth-colour gap: measurement (`lag`), correction (`correct`) and its two check images. |
+| `scripts/depth_lag.py` | The depth-colour gap: measurement and correction (`correct`) and its two check images. |
 | `scripts/poses.py`, `scripts/pose_backends.py` | FoundationPose register on every row and camera (container `sia-foundationpose`, or the machine's own environment), with resume. |
 | `scripts/series.py` | Pose analysis: phases, plausibility, D2 symmetry resolution, local velocity fits, depth vs board plane, depth correction. |
 | `scripts/friction.py` | Friction stage: observation files, throw classification, fit configs, fits (container `sia-simple`), the predictions (stop prediction, mid-slide test). |
@@ -50,7 +50,7 @@ the recordings (capture-settings file). Stored poses are never changed: the anal
 | `patches/foundationpose-memory.patch` | `max_batch` chunking applied to `external/FoundationPose` (GPU memory only). |
 | `results/inputs/` | One `<set>.json` selection per clip set (clip windows, SAM2 prompts, review labels) and `capture_settings.json` (exposure and gain of every recording). |
 | `results/clips/<set>/<clip>/` | One clip: `input.json` (the record) and `prepare/`, `poses/`, `analysis/` (see "A clip folder"). |
-| `results/analysis/` | `depth_correction.json`, the summary `analyse` writes; read by `report friction`. |
+| `results/analysis/` | `depth_correction.json`, the summary `analyse` writes; read by the friction report. |
 | `results/friction/`, `results/pose_report/` | Friction fits, predictions and report; pose quality report. |
 | `results/tests/` | One folder per one-off experiment of the development (see `results/tests/INDEX.txt`); archived ones are in `results/_excluded/tests_archive_2026-12-02/`. |
 | `data/`, `checkpoints/`, `external/`, `.venv/`, `results/`, `studies/` | Recordings (read-only), weights, vendored repos, environment, outputs, one-off studies and the pipeline before 2026-12-19. Git-ignored. |
@@ -69,25 +69,34 @@ Run from `Perception/`. Stages marked GPU take the shared lock `/tmp/sia_percept
 started when needed and stopped again if the stage started them.
 
 ```sh
-# 1. propose the throws of the recording (GPU for the SAM2 part)
-.venv/bin/python -P scripts/pipeline.py propose data/collection233/run1 --out results/overview_collection233   # results/overview_collection233/collection233_run1_proposed.json
-# review the proposal's exceptions on their check images, set reviewed: true, copy the file to results/inputs/collection233.json, add the
-# recording to results/inputs/capture_settings.json (exposure, gain) and a clip set `collection233` to configs/pipeline.yaml (clip_sets)
-
-# 2. clips, gap, poses
-.venv/bin/python -P scripts/pipeline.py prepare --set collection233 --mask-check --depth-check    # GPU (SAM2): rows, images, depth, masks
-.venv/bin/python -P scripts/pipeline.py lag --sets collection233                                  # measures the depth-colour gap; prints a depth_lag.values block
-# paste that block into configs/pipeline.yaml under depth_lag: values: (the per-run lines); `correct` refuses to run without it
-.venv/bin/python -P scripts/pipeline.py correct --set collection233                               # prepare/depth_lag.npz + the stage and gap check images
-.venv/bin/python -P scripts/pipeline.py poses --set collection233 --pose-check                    # GPU container: poses/<view>_lag.npz (both cameras)
-
-# 3. analysis, friction, predictions, reports
-.venv/bin/python -P scripts/pipeline.py analyse --sets collection233 --out results/analysis_collection233       # series + depth_correction.json
-# name the recording in configs/pipeline.yaml friction.first_pass (one pooled fit) and/or friction.second_pass (one fit per entry), then:
-.venv/bin/python -P scripts/pipeline.py friction --sets collection233 --out results/friction_collection233     # plan, fits (EKI + CEM, both cameras), predictions, figures
-.venv/bin/python -P scripts/pipeline.py report pose --sets collection233 --out results/friction_collection233
-.venv/bin/python -P scripts/pipeline.py report friction --friction results/friction_collection233 --analysis results/analysis_collection233 --out results/friction_collection233
+# everything, one command (the set is named like its recording and needs no entry in the config)
+.venv/bin/python -P scripts/pipeline.py run --set collection233_run1          # results/runs/collection233_run1/{analysis,friction}
 ```
+
+`run` proposes the selection when `results/inputs/collection233_run1.json` does not exist yet, then runs every stage below for that set alone
+and stops at the first stage that fails. The same, stage by stage, to look at each result before going on or to repeat a stage after a change:
+
+```sh
+.venv/bin/python -P scripts/pipeline.py propose data/collection233/run1       # GPU (SAM2): results/inputs/collection233_run1.json + one image per throw in results/inputs/collection233_run1/
+.venv/bin/python -P scripts/pipeline.py prepare --set collection233_run1      # GPU (SAM2): rows, images, depth, masks; mask and depth check images
+.venv/bin/python -P scripts/pipeline.py correct --set collection233_run1      # measures the depth-colour gap, writes prepare/depth_lag.npz + the stage and gap check images
+.venv/bin/python -P scripts/pipeline.py poses --set collection233_run1        # GPU container: poses/<view>_lag.npz (both cameras) + the pose check image
+.venv/bin/python -P scripts/pipeline.py analyse --sets collection233_run1 --out results/runs/collection233_run1/analysis    # series, depth_correction.json, pose report
+.venv/bin/python -P scripts/pipeline.py friction --sets collection233_run1 --out results/runs/collection233_run1/friction --analysis results/runs/collection233_run1/analysis   # plan, fits (EKI + CEM, both cameras), predictions, figures, friction report
+```
+
+What is still done by hand, and only when wanted:
+
+- **Review of the selection.** Open the selection's `exceptions` list and the throw images, correct or delete entries, set `reviewed: true`
+  (`prepare` warns about entries not reviewed). Do it before `prepare`: a clip whose entry changed afterwards is refused until its folder is
+  moved away. A selection file is never overwritten; move it away to propose again.
+- **Exposure and gain.** They are not saved in the recordings. Add the recording to `results/inputs/capture_settings.json` before proposing;
+  without a record the proposal states no settings and the reports show "assumed auto, not recorded".
+- **The gap values.** `correct` uses the values it measures on the set (`<set folder>/lag_<set>.json`). To fix them, or to use other values,
+  paste them under `depth_lag: values:` in the config, which takes precedence.
+- **Which throws are fitted together.** A recording the config does not name gets its own fit (`second_<collection>_<run>`); name it in
+  `friction.first_pass` to pool it with others, or in `friction.second_pass` (as a collection) to fit several runs as one.
+- **Another object, or several recordings in one set**: an entry under `clip_sets` in the config (see `collection232_run18`, the can).
 
 `prepare`, `correct` and `poses` take `--clips a,b` to work on some clips of the set only. The friction stage fits one object per folder. The
 stored default results (2026-12-04, positions and orientation) cover the white paper and one tablecloth recording: `results/friction` holds the
@@ -101,10 +110,10 @@ results land (`--out` folders; without `--out` the stored folders of `paths` are
   the closed-form deceleration estimate per throw) and the check block the stage prints;
 - the stop prediction and the mid-slide test: `<friction folder>/fits/predictions.json` (per fit and camera: per-throw and summary numbers) and
   one figure per throw in `fits/series/`;
-- the reports: `friction_report.html` and `pose_quality_report.html` in their `--out` folders.
+- the reports: `friction_report.html` in the friction folder (`friction`) and `pose_quality_report.html` (`analyse`: with `--out` there, else in `paths.pose_report`).
 
-`friction --steps plan,fit,predict` is the default; `--steps fit --fits first_pass_eki` repeats one fit, `--steps predict` only the predictions
-(it needs the EKI fits). A friction run fits the entries of the plan that are present in its `--sets`; with several recordings in one set
+`friction --steps plan,fit,predict,report` is the default; `--steps fit --fits first_pass_eki` repeats one fit, `--steps predict` only the
+predictions (it needs the EKI fits), `--steps report` only the report. `run` takes `--fits` too. A friction run fits the entries of the plan that are present in its `--sets`; with several recordings in one set
 (as collection231) list each run in `second_pass` to fit them one by one.
 
 ## Machines: Pacman and Jedi
@@ -138,12 +147,11 @@ graphics card and PyTorch build): the measured gap was 8.86 ms + 4.77 mm / 13.02
 | --- | --- | --- |
 | `propose` | The proposed selection of a hand-throw recording (`scripts/propose.py`): every throw with its window, seed frame, SAM2 prompts and labels, one check image per throw and a list of exceptions to look at. | the recording, GPU (SAM2) |
 | `prepare` | For every entry of the set's selection: the clip rows, both cameras' colour images and aligned depth, SAM2 masks from the entry's prompt (long clips in chunks); writes `input.json` last (its presence means prepared). A clip whose entry changed since is refused, not silently reused. | GPU (SAM2) |
-| `lag` | The depth-colour gap per run and camera from the set's hand throws: on fast slide rows the depth's box is located against the colour mask (both cut by the plane 13 mm above the table); the lag is the offset along the motion over the speed. Prints the `depth_lag.values` block (per clip set and per run) and writes `lag_<sets>.json`. | prepared clips |
-| `correct` | The gap-corrected depth `prepare/depth_lag.npz` of the hand throws: on flight and slide rows the depth around the box is moved by the box's image displacement over the lag (optionally the camera's next depth frame first), each moved value scaled so that its point keeps its height above the table. Also the two check images. Stops with the lag command when a throw has no measured values and no opt-out. | `depth_lag.values` |
+| `correct` | First the depth-colour gap per run and camera from the set's hand throws: on fast slide rows the depth's box is located against the colour mask (both cut by the plane 13 mm above the table); the lag is the offset along the motion over the speed (`<set folder>/lag_<set>.json`). Then the gap-corrected depth `prepare/depth_lag.npz`: on flight and slide rows the depth around the box is moved by the box's image displacement over the lag (optionally the camera's next depth frame first), each moved value scaled so that its point keeps its height above the table. The values of `depth_lag.values` in the config are used where it has an entry, else the measured ones. Also the two check images. | prepared clips |
 | `poses` | FoundationPose register per row and camera on the corrected depth into `poses/<view>_lag.npz` (resumes a stopped run). Refreshes the check images with the poses drawn. | GPU container |
-| `analyse` | Phases from the review labels, plausibility (below the table, position jumps), symmetry resolution, local velocity fits, the per-camera depth correction (each pose moved toward its camera by the median table range error of the raw depth against the calibrated board plane, measured on the analysed hand throws of the same calibration), the resolved and corrected series into `analysis/`. | poses |
-| `friction` | plan: observation files (table frame per calibration, every usable throw's window from the first slide frame to 0.3 s into the rest), the fit plan and one EKI and one CEM config per fit and camera. fit: the fits in the SIMPLE container. predict: the stop prediction, the mid-slide test, the per-throw figures. | analysed series, container `sia-simple` |
-| `report` | `pose`: pose quality of the analysed series. `friction`: the fits, predictions and throws of a friction folder. | the stored files |
+| `analyse` | Phases from the review labels, plausibility (below the table, position jumps), symmetry resolution, local velocity fits, the per-camera depth correction (each pose moved toward its camera by the median table range error of the raw depth against the calibrated board plane, measured on the analysed hand throws of the same calibration), the resolved and corrected series into `analysis/`; the time-series check image of every clip and the pose-quality report. | poses |
+| `friction` | plan: observation files (table frame per calibration, every usable throw's window from the first slide frame to 0.3 s into the rest), the fit plan and one EKI and one CEM config per fit and camera. fit: the fits in the SIMPLE container. predict: the stop prediction, the mid-slide test, the per-throw figures. report: the friction report. | analysed series, container `sia-simple` |
+| `run` | All of the above for one clip set, one after the other; proposes the selection first when the set is named like its recording and has none. | the recording |
 
 ## What the friction fit assumes
 
@@ -192,12 +200,12 @@ Throws without a plausible rest row in their window have no slide distance and a
 
 | Image | Written by | What it shows |
 | --- | --- | --- |
-| `prepare/mask_check.jpg` | `prepare --mask-check` | Per row a 3x crop around the box, left and right, with the SAM2 mask outline (green; holes red), its area and the number of pieces. NO MASK in red when SAM2 lost the box. |
-| `prepare/depth_check.jpg` | `prepare --depth-check` | Per row and camera the colour crop next to the recorded depth of the same region as height above the clip's own table plane (TURBO scale, -10 to 50 mm; no depth magenta), with the mask outline and the share of mask pixels at table depth: the depth smear of a moving box. |
+| `prepare/mask_check.jpg` | `prepare` | Per row a 3x crop around the box, left and right, with the SAM2 mask outline (green; holes red), its area and the number of pieces. NO MASK in red when SAM2 lost the box. |
+| `prepare/depth_check.jpg` | `prepare` | Per row and camera the colour crop next to the recorded depth of the same region as height above the clip's own table plane (TURBO scale, -10 to 50 mm; no depth magenta), with the mask outline and the share of mask pixels at table depth: the depth smear of a moving box. |
 | `prepare/stage_check_<view>.jpg` | `correct`, refreshed by `poses` | One row per frame, full frames at half size: colour with the mask outline; the recorded depth; the corrected depth (dark = near, black = no depth); colour with the registered box (magenta). The whole chain of one camera at a glance. |
 | `prepare/lag_check_<view>.jpg` | `correct`, refreshed by `poses` | The flight and slide frames zoomed around the box: colour, recorded depth and corrected depth as height above the table, mask outline green, the registered box magenta. A corrected gap shows as the depth's box moving from behind the mask onto it. |
-| `poses/pose_check.jpg` | `poses --pose-check` | Per row a 3x crop with the registered box drawn (green edges, red long axis) over the colour image and the mask outline; NO POSE where a row failed. |
-| `analysis/analysis_check.png` | `analyse --plot` | Time series of both cameras before (raw poses, rejected samples crossed out) and after the analysis (accepted, flips resolved, depth corrected): x, y, z, heading, speed, phases shaded. |
+| `poses/pose_check.jpg` | `poses` | Per row a 3x crop with the registered box drawn (green edges, red long axis) over the colour image and the mask outline; NO POSE where a row failed. |
+| `analysis/analysis_check.png` | `analyse` | Time series of both cameras before (raw poses, rejected samples crossed out) and after the analysis (accepted, flips resolved, depth corrected): x, y, z, heading, speed, phases shaded. |
 | `fits/<fit>/<optimizer>/<throw>_fit.png` | `friction` (fit) | Simulated against observed positions of each fitted throw and its rotation error. |
 | `fits/series/<throw>_<fit>_<camera>.png` | `friction` (predict) | Observed against predicted x, y, heading, tilt and speed over time for the stop prediction and the mid-slide run, with the position and rotation error over time. |
 
@@ -249,13 +257,13 @@ Defined once, in `scripts/common.py` (`CLIP_FILES`); `{view}` = left | right. Th
 | `input.json` | prepare (last) | The record: cameras (K, W), object, review labels, selection entry; its presence means the clip is prepared. |
 | `prepare/images.npz`, `prepare/depth.npz` | prepare | Rows, capture times, BGR images of both cameras; raw aligned depth of the same rows with validity flags. |
 | `prepare/masks_{view}.npz` | prepare | SAM2 masks of the box, packed bits. |
-| `prepare/mask_check.jpg`, `prepare/depth_check.jpg` | prepare (options) | Check images, see above. |
+| `prepare/mask_check.jpg`, `prepare/depth_check.jpg` | prepare | Check images, see above. |
 | `prepare/depth_lag.npz` | correct | The gap-corrected depth, the keys of `depth.npz`, per row whether it changed, and the correction record (values used and where from, rows moved or left without depth, the gap measured before and after). |
 | `prepare/stage_check_{view}.jpg`, `prepare/lag_check_{view}.jpg` | correct, poses | Check images, see above. |
 | `poses/{view}_lag.npz`, `poses/{view}_lag.json` | poses | FoundationPose register per row on the gap-corrected depth (object-in-own-camera), its run config (resume fingerprint) and progress report. |
-| `poses/pose_check.jpg` | poses --pose-check | Check image, see above. |
+| `poses/pose_check.jpg` | poses | Check image, see above. |
 | `analysis/{view}_resolved.npz`, `analysis/{view}_corrected.npz` | analyse | World-frame series with D2 symmetry resolved and plausibility labels; the same with the per-camera depth correction (what `friction` reads), plus per row the row-time-corrected capture time (`capture_row_s`) and the depth-free two-camera position of the box with its ray miss (`two_view_xyz`, `two_view_miss_mm`; every row where both cameras have a mask; stored, used by no stage yet). |
-| `analysis/analysis_check.png` | analyse --plot | Check image, see above. |
+| `analysis/analysis_check.png` | analyse | Check image, see above. |
 
 `analyse` writes the resolved and corrected series into the clip folders of the sets it is given; without `--sets` it uses every clip set in
 the config (it would rewrite their series files). `prepare` keeps a clip whose `input.json` exists only while its selection entry still gives
@@ -280,6 +288,9 @@ pipeline of the hand throws (box and can): removed were the tray path (clip set 
 plane of the simulator, the stored depth shifts of `analysis.depth_correction_from`), the optimizers other than EKI and CEM, the `surface`
 position option, and the hand-selection helpers of the first stage (`overview` and `overview --seed`; the stage is now `propose`). The last
 version with all of them is commit eb69479; a copy of it and the one-off studies are kept outside git in `studies/` on Pacman and Jedi.
+The same day the stages were joined: `run` does everything for one set; `lag` became the first step of `correct` and its measured values are
+used where the config gives none; the check images are always drawn; the reports are written by `analyse` and `friction`; a recording needs
+no clip-set entry, no capture-settings record and no fit-plan entry to be run.
 Later that day the default became `position_and_rotation` (the week-8 version-1 numbers, 0.364 / 0.357 on the white paper, were positions
 only) and the stored default outputs were regenerated with it for collection232 run 16, collection231 run 1 and the can (EKI; the other
 runs and the CEM fits were not run).
