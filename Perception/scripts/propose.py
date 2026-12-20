@@ -30,7 +30,7 @@ from collections import Counter, deque
 from pathlib import Path
 import numpy as np
 from common import CFG, VIEWS, rel, write_json, write_image, check
-from clips import timestamps, run_dir, cameras, capture_record, capture_records
+from clips import timestamps, run_dir, cameras, capture_records, require_settings
 
 PR = CFG['propose']
 
@@ -480,6 +480,10 @@ def propose(src, f):
     for x in (f, f.with_suffix('')):   # the JSON and its check images: neither is ever overwritten
         if x.exists():
             raise SystemExit(f'{rel(x)} exists: a selection is never overwritten (move it away to propose again)')
+    try:   # exposure and gain must be known before anything is made from the recording
+        require_settings(capture_records(), source)
+    except ValueError as err:
+        raise SystemExit(f'propose: {err}')
     t0 = time.time()
     ts = timestamps(run_dir(source))
     rows = distinct_rows(ts)
@@ -516,8 +520,8 @@ def write_proposal(source, f, cands, dropped, gpu_s):
     t_left = ts['cam_left_color_hw_ts'][rows].astype(float) / 1e3 - ts['step_start'][0]
     t_right = (ts['cam_right_color_hw_ts'].astype(float) / 1e3 - ts['step_start'][0])[rows]
     cam, n, d = geometry(source)
-    rec = capture_record(capture_records(), source)
-    settings = dict(exposure=rec.get('exposure_setting'), gain=rec.get('gain')) if rec else dict(exposure=None, gain=None)
+    rec = require_settings(capture_records(), source)
+    settings = dict(exposure=rec['exposure_setting'], gain=rec['gain'])
     col, run = source.split('/')
     entries, others = [], []
     folder = f.with_suffix('')
@@ -539,8 +543,6 @@ def write_proposal(source, f, cands, dropped, gpu_s):
         if not c['throw']:
             others.append(dict(where, rule='not_a_throw', why=c['why_not']))
             continue
-        if rec is None:
-            c['exceptions'].append(f'no capture-settings record for {source}: exposure and gain unknown (taken as automatic)')
         entries.append(dict(source=source, clip=clip, **c['entry'], settings=settings, reviewed=False,
                             note='Proposed by propose (scripts/propose.py). A reviewer sets reviewed to true after checking it.',
                             proposal=dict(rest_s=[round(float(clock[rows[c['k0']]]), 3), round(float(clock[rows[c['k1']]]), 3)], travel_px=c['travel_px'],

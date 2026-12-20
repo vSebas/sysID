@@ -147,6 +147,17 @@ def capture_record(records, source):
     return next((r for r in records if r.get('collection') == int(col.removeprefix('collection')) and r.get('run') == int(run.removeprefix('run'))), None)
 
 
+def require_settings(records, source):
+    """The capture-settings record of a recording, with exposure and gain stated; otherwise the reason as a ValueError. Neither value is saved
+    in the recordings, so a recording without them is not processed."""
+    rec = capture_record(records, source)
+    if rec is None:
+        raise ValueError(f"{source} has no record in {CFG['paths']['capture_settings']}: add one with its exposure_setting (100 us units) and gain")
+    if rec.get('exposure_setting') is None or rec.get('gain') is None:
+        raise ValueError(f"the record of {source} in {CFG['paths']['capture_settings']} states no exposure_setting or no gain: both are needed")
+    return rec
+
+
 def setting_label(record, exposure, gain):
     """Setting of a recording as shown in the reports: '<ms> ms / gain <g>', 'auto (reported)' or 'assumed auto, not recorded'."""
     r = record or {}
@@ -203,11 +214,11 @@ def check_entry(e, records):
         raise ValueError(f'{where}: missing {sorted(need - set(e))}')
     if not e['end_s'] > e['start_s']:
         raise ValueError(f'{where}: need start_s < end_s')
-    rec = capture_record(records, e['source'])
-    if rec is None:   # exposure and gain are not saved in the recordings: without a record only an entry that states none is accepted
-        if (e['settings']['exposure'], e['settings']['gain']) != (None, None):
-            raise ValueError(f'{where}: {e["source"]} has no capture-settings record, but the entry states settings {e["settings"]}')
-    elif (e['settings']['exposure'], e['settings']['gain']) != (rec.get('exposure_setting'), rec.get('gain')):
+    try:
+        rec = require_settings(records, e['source'])
+    except ValueError as err:
+        raise ValueError(f'{where}: {err}') from None
+    if (e['settings']['exposure'], e['settings']['gain']) != (rec.get('exposure_setting'), rec.get('gain')):
         raise ValueError(f'{where}: settings {e["settings"]} differ from the capture-settings record ({rec.get("exposure_setting")}, {rec.get("gain")}) (exposure in 100 us units)')
     for v in VIEWS:
         p = e['prompts'][v]
