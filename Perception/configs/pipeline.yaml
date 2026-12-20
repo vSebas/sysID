@@ -182,6 +182,8 @@ friction:                           # the object on the table from hand throws (
   first_pass: {'8 ms / gain 80': [collection232/run16]}
   second_pass: [collection231/run1, collection231/run2, collection231/run3, collection231/run4, collection231/run5, collection229/run10, collection229/run11,
                 collection229/run12, collection229/run13, collection229/run14, collection232/run18]
+  fit_optimizers: [eki]             # the fits made by default. The plan also writes a CEM config of every fit; it is fitted only when named
+                                    # (--fits <fit>_cem) or when cem is added here, as a cross-check of the search.
   # The observations and the fit (every plan writes them into plan.json `options`).
   observation: position_and_rotation   # the default: the registered rotation is fitted too (weight model.observation_weights.rotation_rad); position_only switches the
                                     # rotation weight off (1e6 rad): it was used for the week-8 version-1 numbers and lowers nothing but the rotation match. A cylinder

@@ -492,6 +492,12 @@ def fit_names(out):
     return list(plan_.get('configs', {}))
 
 
+def default_fits(out):
+    """The fits made when none is named: those of the optimizers in friction.fit_optimizers (EKI). The plan also writes a CEM config for
+    every fit, fitted only when named (--fits <fit>_cem), as a cross-check of the search."""
+    return [n for n in fit_names(out) if n.rsplit('_', 1)[-1] in F['fit_optimizers']]
+
+
 def sha1_of(*files):
     h = hashlib.sha1()
     for f in files:

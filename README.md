@@ -45,7 +45,8 @@ $P analyse  --sets $S --out $R/analysis
 $P friction --sets $S --out $R/friction --analysis $R/analysis
 ```
 
-`--clips a,b` limits prepare, correct and poses to some clips. `friction --steps fit --fits NAME` repeats one fit; `run` takes `--fits` too.
+`--clips a,b` limits prepare, correct and poses to some clips. The fits use EKI. Each fit also has a CEM
+version as a cross-check of the search, run only when named: `friction --steps fit --fits first_pass_cem` (`run` takes `--fits` too).
 `pipeline.py --help` lists every option.
 
 ## Where to check the results
@@ -78,7 +79,7 @@ A WARNING never stops a stage and never changes a result.
 | --- | --- |
 | `scripts/pipeline.py` | The command line; one function per stage. |
 | `scripts/propose.py`, `clips.py`, `depth_lag.py`, `poses.py`, `series.py`, `friction.py`, `reports.py` | The stages, in that order. |
-| `scripts/video_sysid.py`, `optimizers.py` | The friction fit in SIMPLE, with its two optimizers (EKI, CEM). |
+| `scripts/video_sysid.py`, `optimizers.py` | The friction fit in SIMPLE and its optimizers (EKI, the default; CEM, a cross-check). |
 | `configs/pipeline.yaml` | Every setting, each with a comment saying what it is and where its value comes from. |
 | `configs/machines.yaml` | What differs between machines. |
 | `assets/` | The meshes of the box and the can. |

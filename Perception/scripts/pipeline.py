@@ -103,7 +103,7 @@ def friction(sets, out, analysis, steps, fits=None):
     if 'plan' in steps:
         FR.plan(series.analyse_all(records_for(sets), write=False)[0], out)
     if 'fit' in steps:
-        FR.run_fits(out, fits.split(',') if fits else FR.fit_names(out))
+        FR.run_fits(out, fits.split(',') if fits else FR.default_fits(out))
     if 'predict' in steps:
         rc = FR.in_simple(f'python scripts/friction.py predict {rel(out)}', CFG['friction']['fit_timeout_s'])
         if rc == 0:
@@ -155,7 +155,7 @@ def main():
     ap.add_argument('--out', type=Path)
     ap.add_argument('--analysis', type=Path, help='friction: the folder holding depth_correction.json (default paths.analysis)')
     ap.add_argument('--steps', default='plan,fit,predict,report', help='friction: plan, fit, predict (stop prediction, mid-slide test, per-throw figures), report')
-    ap.add_argument('--fits', help='run/friction fit step: config names, a subset of the fits plan.json lists (the default: all of them; others are refused)')
+    ap.add_argument('--fits', help='run/friction fit step: config names, a subset of the fits plan.json lists (the default: the EKI fits, friction.fit_optimizers; a CEM fit runs only when named, <fit>_cem)')
     a = ap.parse_args()
     P = CFG['paths']
     if a.stage in ('run', 'prepare', 'correct', 'poses') and not a.set:
