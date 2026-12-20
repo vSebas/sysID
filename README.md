@@ -1,13 +1,8 @@
 # Friction of a thrown object from two cameras
 
-Two fixed RealSense D415 cameras film a small box (or a can) thrown by hand onto a table. From a recording, the pipeline:
-
-1. finds the throws and cuts each into a clip (`propose`, `prepare`: SAM2 masks);
-2. corrects the depth images for the few milliseconds they lag behind the colour images (`correct`);
-3. estimates the object's 6D pose in every frame of both cameras (`poses`: FoundationPose);
-4. turns the poses into a time series on the table (`analyse`);
-5. fits one friction coefficient to the slides with the SIMPLE simulator, once per camera, and tests it by predicting where each throw stops
-   (`friction`).
+Two fixed RealSense D415 cameras film a small box (or a can) thrown by hand onto a table. From a recording, the pipeline finds the throws,
+estimates the object's 6D pose in every frame of both cameras, and fits the friction coefficient between object and table by matching the
+SIMPLE simulator to the slides. It then tests that friction by predicting where each throw stops.
 
 ## Run it
 
@@ -49,16 +44,21 @@ $P friction --sets $S --out $R/friction --analysis $R/analysis
 version as a cross-check of the search, run only when named: `friction --steps fit --fits first_pass_cem` (`run` takes `--fits` too).
 `pipeline.py --help` lists every option.
 
-## Where to check the results
+## The stages and where to check their results
 
-| Stage | Look at |
-| --- | --- |
-| propose | `results/inputs/<set>.json` (the throws; its `exceptions` list names the doubtful ones) and one image per throw in `results/inputs/<set>/` |
-| prepare | `results/clips/<set>/<clip>/prepare/mask_check.jpg`, `depth_check.jpg` |
-| correct | `results/clips/<set>/lag_<set>.json` (the measured lag) and `<clip>/prepare/lag_check_{left,right}.jpg`, `stage_check_{left,right}.jpg` |
-| poses | `<clip>/poses/pose_check.jpg` |
-| analyse | `<clip>/analysis/analysis_check.png` and `results/runs/<set>/analysis/pose_quality_report.html` |
-| friction | `results/runs/<set>/friction/friction_report.html`: the friction per camera, the fit of every throw, the stop predictions |
+`run` executes these six stages in order; each can also be run on its own. Paths are relative to `Perception/`; `<clip>` stands for
+`results/clips/<set>/<clip>`.
+
+| # | Stage | What it does | Look at afterwards |
+| --- | --- | --- | --- |
+| 1 | `propose` | Finds the throws in the recording and writes the selection: per throw its time window, start frame and mask prompt. Skipped by `run` when the selection exists. | `results/inputs/<set>.json` (its `exceptions` list names the doubtful throws) and one image per throw in `results/inputs/<set>/` |
+| 2 | `prepare` | Cuts each throw into a clip: colour images, depth, and the SAM2 mask of the object in every frame. | `<clip>/prepare/mask_check.jpg`, `depth_check.jpg` |
+| 3 | `correct` | Measures how many milliseconds the depth images lag behind the colour images, then shifts the depth around the object to compensate. | `results/clips/<set>/lag_<set>.json` (the measured lag) and `<clip>/prepare/lag_check_{left,right}.jpg`, `stage_check_{left,right}.jpg` |
+| 4 | `poses` | FoundationPose estimates the object's 6D pose in every frame, for both cameras. The long stage: about half of the run time. | `<clip>/poses/pose_check.jpg` |
+| 5 | `analyse` | Turns the poses into a time series on the table: labels flight, slide and rest, rejects implausible poses, resolves the box's symmetry, applies a per-camera depth shift. | `<clip>/analysis/analysis_check.png` and `results/runs/<set>/analysis/pose_quality_report.html` |
+| 6 | `friction` | Fits one friction coefficient per camera to the slides with SIMPLE, then tests it by predicting where each throw stops. | `results/runs/<set>/friction/friction_report.html`: the friction per camera, the fit of every throw, the stop predictions |
+
+Stages 1, 2 and 4 use the graphics card.
 
 The numbers behind the friction report are in `friction/fits/<fit>/<optimizer>/summary.json` and `friction/fits/predictions.json`.
 
