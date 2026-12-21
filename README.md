@@ -20,7 +20,18 @@ Before the first run:
 2. **Give the recording's exposure and gain** in `Perception/configs/capture_settings.json`. They are not saved in the recordings, and the
    pipeline refuses a recording without them.
 
-Then, with the recording in `data/collection233/run1`:
+3. **Put the dataset where the code looks for it**: `Perception/data/<collectionNNN>/<runN>/`, for example `data/collection232/run16/`.
+   Either copy the collection folders into `Perception/data/`, or make `data` a link to the folder that holds them:
+
+   ```sh
+   ln -s /path/to/dataset data      # /path/to/dataset contains collection232/run16/...
+   ```
+
+   A run folder must contain `left_color.mp4`, `right_color.mp4`, `left_depth.npz`, `right_depth.npz`, `metadata.yml` (the camera
+   calibration) and `trajectory.hdf5`. The folder names give the set name: `collection232/run16` is the set `collection232_run16`.
+   The recordings are only read. On Jedi the setup script makes this link to `/data/franka/experiments`.
+
+Then, for the recording in `data/collection233/run1`:
 
 ```sh
 .venv/bin/python -P scripts/pipeline.py run --set collection233_run1
@@ -111,7 +122,7 @@ The commands are the same on both.
 ```sh
 bash Perception/scripts/setup/build_fp_env.sh     # FoundationPose environment (needs external/FoundationPose and checkpoints/foundationpose from Pacman)
 bash Perception/scripts/setup/build_pipe_env.sh   # host environment with SAM2, linked as Perception/.venv; links data/ to /data/franka/experiments
-# copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt and results/inputs/
+# copy from Pacman: checkpoints/sam2.1_hiera_tiny.pt (and results/inputs/ to reuse the reviewed selections)
 ```
 
 A full run of one recording of 20 throws takes about 25 minutes on Jedi.
