@@ -7,7 +7,7 @@
 
 paths:
   data: data                      # raw recordings data/<collectionNNN>/<run> (read-only)
-  capture_settings: results/inputs/capture_settings.json   # exposure and gain of every recording (not saved in the recordings)
+  capture_settings: configs/capture_settings.json   # exposure and gain of every recording (not saved in the recordings)
   clips: results/clips            # <clip set>/<clip>/: input.json + prepare/, poses/, analysis/ (layout: scripts/common.py CLIP_FILES; each clip set names its folder below)
   analysis: results/analysis      # default --out of analyse: depth_correction.json (the analysis summary), read by friction (--analysis)
   friction: results/friction      # default --out of friction

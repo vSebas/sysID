@@ -17,7 +17,7 @@ Before the first run:
    echo 'export SIA_BASE=/data/franka/<your folder>' >> ~/.bashrc && source ~/.bashrc
    ```
 
-2. **Give the recording's exposure and gain** in `results/inputs/capture_settings.json`. They are not saved in the recordings, and the
+2. **Give the recording's exposure and gain** in `Perception/configs/capture_settings.json`. They are not saved in the recordings, and the
    pipeline refuses a recording without them.
 
 Then, with the recording in `data/collection233/run1`:
@@ -83,7 +83,7 @@ A WARNING never stops a stage and never changes a result.
 | `configs/pipeline.yaml` | Every setting, each with a comment saying what it is and where its value comes from. |
 | `configs/machines.yaml` | What differs between machines. |
 | `assets/` | The meshes of the box and the can. |
-| `results/inputs/` | The selections and `capture_settings.json`. Not in git. |
+| `results/inputs/` | The selections. Not in git. |
 | `results/clips/<set>/<clip>/` | One clip: `prepare/`, `poses/`, `analysis/`. Not in git. |
 | `data/`, `checkpoints/`, `external/`, `.venv/`, `studies/` | Recordings, weights, FoundationPose, the environment, old studies. Not in git. |
 
